@@ -11,13 +11,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
@@ -25,6 +26,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -131,9 +133,14 @@ class CastActivity : ComponentActivity() {
       Intent.ACTION_SEND ->
         (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: intent.clipData?.getItemAt(0)?.uri)
           ?.let { it to intent.type }
+          ?: intent.getStringExtra(Intent.EXTRA_TEXT)?.let(::linkIn)?.let { Uri.parse(it) to null }
       else -> null
     }
   }
+
+  /** The first stream link in shared text: a browser or chat app shares a page's text with it. */
+  private fun linkIn(text: String): String? =
+    Regex("""(https?|udp|rtp|rtsp|rtmp)://\S+""").find(text)?.value?.trimEnd('.', ',', ')', '"')
 
   @Composable
   private fun Screen() {
@@ -154,20 +161,67 @@ class CastActivity : ComponentActivity() {
       if (wanted.isNotEmpty()) permissions.launch(wanted.toTypedArray())
     }
 
-    Column(
-      Modifier.fillMaxSize()
-        .safeDrawingPadding()
-        .verticalScroll(rememberScrollState())
-        .padding(16.dp),
+    var filter by remember { mutableStateOf("") }
+    val channels =
+      remember(state.channels, filter) {
+        if (filter.isBlank()) state.channels
+        else
+          state.channels.filter {
+            it.name.contains(filter, ignoreCase = true) ||
+              it.group?.contains(filter, ignoreCase = true) == true
+          }
+      }
+    LazyColumn(
+      Modifier.fillMaxSize().safeDrawingPadding(),
+      contentPadding = PaddingValues(16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Text("Cast Player", style = MaterialTheme.typography.headlineMedium)
-      castError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-
-      SourceCard(state) { pick.launch(arrayOf("video/*")) }
-      DeviceCard(state)
-      state.plan?.let { PlanCard(state, it) }
-      StatusCard(state)
+      item { Text("t2c", style = MaterialTheme.typography.headlineMedium) }
+      castError?.let { error -> item { Text(error, color = MaterialTheme.colorScheme.error) } }
+      item { SourceCard(state) { pick.launch(arrayOf("*/*")) } }
+      item { DeviceCard(state) }
+      state.plan?.let { plan -> item { PlanCard(state, plan) } }
+      item { StatusCard(state) }
+      if (state.channels.isNotEmpty()) {
+        item {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+              "${state.channelsTitle ?: "Channels"} · ${state.channels.size}",
+              Modifier.weight(1f),
+              style = MaterialTheme.typography.titleMedium,
+            )
+            TextButton(onClick = CastPipeline::clearChannels) { Text("Close") }
+          }
+        }
+        item {
+          OutlinedTextField(
+            value = filter,
+            onValueChange = { filter = it },
+            label = { Text("Search channels or groups") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
+        items(channels) { channel ->
+          val playing =
+            state.source?.url == channel.url || state.sourceUri?.toString() == channel.url
+          Card(
+            onClick = { CastPipeline.playChannel(channel) },
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+              Text(
+                channel.name,
+                style = MaterialTheme.typography.bodyLarge,
+                color =
+                  if (playing) MaterialTheme.colorScheme.primary
+                  else MaterialTheme.colorScheme.onSurface,
+              )
+              channel.group?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
+          }
+        }
+      }
     }
   }
 
@@ -175,18 +229,41 @@ class CastActivity : ComponentActivity() {
   private fun SourceCard(state: UiState, onPick: () -> Unit) {
     Card(Modifier.fillMaxWidth()) {
       Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Video", style = MaterialTheme.typography.titleMedium)
+        Text("Source", style = MaterialTheme.typography.titleMedium)
         val source = state.source
         when {
           state.stage == Stage.PROBING -> Text("Reading ${state.sourceUri?.lastPathSegment}…")
           source == null ->
-            Text("Open a video from another app with Cast Player, or pick one here.")
+            Text(
+              "Open a video or IPTV stream from another app with t2c, paste a stream or " +
+                "playlist URL, or pick a file.",
+            )
           else -> {
             Text(source.title, style = MaterialTheme.typography.bodyLarge)
             Text(describe(source), style = MaterialTheme.typography.bodyMedium)
           }
         }
-        OutlinedButton(onClick = onPick) { Text("Pick a video") }
+        var link by remember { mutableStateOf("") }
+        OutlinedTextField(
+          value = link,
+          onValueChange = { link = it },
+          label = { Text("Stream or playlist URL") },
+          placeholder = { Text("https://…/playlist.m3u, .m3u8, .ts, udp://@239…") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Button(
+            onClick = {
+              val (url, headers) = M3uParser.splitPipe(link.trim())
+              CastPipeline.setSource(Uri.parse(url), null, headers)
+            },
+            enabled = link.isNotBlank(),
+          ) {
+            Text("Open")
+          }
+          OutlinedButton(onClick = onPick) { Text("Pick a file") }
+        }
       }
     }
   }
@@ -256,6 +333,10 @@ class CastActivity : ComponentActivity() {
             is CastPlan.Direct -> "Plays as it is"
             is CastPlan.Convert ->
               if (plan.isRemux) "Remux to MP4" else "Transcode to ${target(plan, state.source)}"
+            is CastPlan.Stream ->
+              if (plan.proxied) "Stream through this phone" else "Stream from its origin"
+            is CastPlan.Relay ->
+              if (plan.convertAudio) "Re-cut into HLS, audio to AAC" else "Re-cut into HLS"
             is CastPlan.Unsupported -> "Cannot cast"
           }
         Text(title, style = MaterialTheme.typography.titleMedium)
@@ -272,12 +353,14 @@ class CastActivity : ComponentActivity() {
         val status =
           when (state.stage) {
             Stage.IDLE -> if (state.source == null) "Waiting for a video" else "Ready"
-            Stage.PROBING -> "Reading the video"
+            Stage.PROBING -> "Reading the source"
+            Stage.RELAYING -> "Starting the stream: ${state.relay ?: "…"}"
             Stage.CONVERTING ->
               "Converting" + (state.progress?.let { " ${(it * 100).roundToInt()}%" } ?: "…")
             Stage.LOADING -> "Sending to ${state.deviceName}"
             Stage.BUFFERING -> "Buffering"
-            Stage.PLAYING -> "Playing on ${state.deviceName}"
+            Stage.PLAYING ->
+              "Playing on ${state.deviceName}" + (state.relay?.let { " · $it" } ?: "")
             Stage.PAUSED -> "Paused"
             Stage.ENDED -> "Finished"
             Stage.FAILED -> state.message ?: "Failed"
@@ -288,7 +371,7 @@ class CastActivity : ComponentActivity() {
             if (state.stage == Stage.FAILED) MaterialTheme.colorScheme.error
             else MaterialTheme.colorScheme.onSurface,
         )
-        if (state.stage == Stage.CONVERTING) {
+        if (state.stage == Stage.CONVERTING || state.stage == Stage.RELAYING) {
           val progress = state.progress
           if (progress != null) {
             LinearProgressIndicator(progress = { progress }, Modifier.fillMaxWidth())
@@ -297,7 +380,9 @@ class CastActivity : ComponentActivity() {
           }
         }
         val playing = state.stage in setOf(Stage.PLAYING, Stage.PAUSED, Stage.BUFFERING)
-        if (playing && state.durationMs > 0) {
+        val live = state.source?.live == true || state.plan is CastPlan.Relay
+        if (playing && live) Text("● LIVE", color = MaterialTheme.colorScheme.error)
+        if (playing && !live && state.durationMs > 0) {
           var dragging by remember { mutableStateOf<Float?>(null) }
           Slider(
             value = dragging ?: state.positionMs.toFloat(),
@@ -327,13 +412,23 @@ class CastActivity : ComponentActivity() {
   }
 
   private fun describe(source: SourceInfo): String = buildString {
-    append(Negotiator.containerName(source.containerMime))
+    append(
+      when (source.kind) {
+        SourceKind.HLS ->
+          "HLS" + if (source.segmentFormat == SegmentFormat.FMP4) " (fMP4)" else " (TS)"
+        SourceKind.DASH -> "DASH"
+        SourceKind.TS_STREAM -> "MPEG-TS stream"
+        SourceKind.FILE -> Negotiator.containerName(source.containerMime)
+      },
+    )
+    if (source.live) append(" · live")
+    if (source.variants.size > 1) append(" · ${source.variants.size} renditions")
     source.videoMime?.let {
-      append(" · ${Negotiator.codecName(it)} ")
+      append(" · ${Negotiator.codecName(it)}")
       val upright = source.rotationDegrees % 180 == 0
       val w = if (upright) source.width else source.height
       val h = if (upright) source.height else source.width
-      append("${w}×$h")
+      if (w > 0 && h > 0) append(" ${w}×$h")
       source.frameRate?.let { fps -> append(" ${fps.roundToInt()} fps") }
       if (source.hdr) append(" HDR")
     }

@@ -44,14 +44,50 @@ same network, and transcodes it first when the receiver can't play it as it is.
 
 The last transcode is kept in the app's cache, so casting the same video again starts at once.
 
+## IPTV
+
+The app also takes the formats IPTV apps and playlists hand out. It opens them from "Open with"
+for the HLS, DASH, MPEG-TS and `mpegurl` MIME types, from links ending in `.m3u8`, `.m3u` or
+`.mpd`, from `udp://` and `rtp://` links, from shared text that contains a stream URL, or from a
+URL typed on the screen.
+
+- **M3U channel lists** (`Playlists.kt`). An `#EXTM3U` list that isn't HLS is shown as a
+  searchable list of channels. It reads the name, `group-title` or `#EXTGRP`, `tvg-logo`, and the
+  headers a channel needs:
+  - `#EXTVLCOPT:http-user-agent` and `http-referrer`;
+  - `#EXTHTTP:{...}`;
+  - `#KODIPROP:inputstream.adaptive.stream_headers`;
+  - Kodi's `url|User-Agent=...&Referer=...`.
+- **HLS and DASH** (`Origin.kt`). When a rendition fits the receiver, the receiver plays the
+  stream itself, live or not. If the stream needs headers, or its server doesn't send CORS
+  headers, the phone proxies it instead: it adds the headers and CORS, and it rewrites the
+  manifest's URLs so they point back through the proxy. Relative URLs are resolved against the
+  manifest's final URL, after any redirect.
+- **MPEG-TS live streams** over HTTP, `udp://` / `rtp://` multicast or unicast, and HLS with TS
+  segments in codecs the receiver can't play (`TsRelay.kt`). The receiver can't play a raw
+  transport stream, so the phone re-cuts it into 2-second HLS segments at keyframes, with no video
+  re-encode. It keeps the video, one audio track and the PCR, and drops teletext, subtitles and
+  other tracks. When the receiver can't play the audio, for example MP2 or AC-3 (common on DVB),
+  the phone converts it to AAC live (`LiveAudioConverter.kt`). AES-128 HLS is decrypted.
+
+Not supported:
+- DRM-protected streams (Widevine, PlayReady and similar).
+- RTSP, RTMP and MMS. The app says so instead of failing silently.
+- Live video in a codec the receiver lacks (MPEG-2 video, or HEVC on an older Chromecast), or
+  bigger than the receiver takes. A live video transcode on the phone isn't attempted.
+- fMP4 HLS or DASH that no rendition fits.
+- Live audio conversion needs a decoder on the phone for that codec. Most phones decode MP2 and
+  AC-3, but not all. Without one, the audio is passed through, and the screen warns that it may be
+  silent.
+
 ## Limits
 
 - Playback starts only after the transcode finishes; the transcoded file isn't streamed while it
   is still being written. A remux takes seconds, but a full transcode takes about as long as the
   video on a mid-range phone.
 - Only the first audio track is kept, and subtitles are not sent.
-- An `http(s)` source that needs a transcode is downloaded through Transformer. Sources that need
-  cookies or headers won't work.
+- An `http(s)` file that needs a transcode is downloaded through Transformer, which doesn't send a
+  channel's headers.
 
 ## Build and test
 
@@ -60,6 +96,10 @@ The last transcode is kept in the app's cache, so casting the same video again s
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The unit tests cover the negotiation table and the HTTP server's range handling.
+The unit tests cover:
+- the negotiation table and the HTTP server's range handling;
+- M3U, HLS and DASH parsing;
+- the MPEG-TS reader and writer, and the relay's segmenting;
+- the proxy end to end, against a loopback origin.
 Probing, transcoding and casting need a real phone and a Cast device on the same network.
 CI (`.github/workflows/build.yml`) runs the same checks and uploads the debug APK.

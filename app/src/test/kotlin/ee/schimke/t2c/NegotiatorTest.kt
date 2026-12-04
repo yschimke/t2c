@@ -149,4 +149,113 @@ class NegotiatorTest {
     assertThat(unknown.videoCodecs).isEqualTo(hd.videoCodecs)
     assertThat(unknown.label).isEqualTo("BRAVIA 4K (1080p H.264)")
   }
+
+  // -- IPTV streams --
+
+  private fun stream(
+    kind: SourceKind,
+    video: String? = Mime.AVC,
+    audio: String? = Mime.AAC,
+    segments: SegmentFormat? = SegmentFormat.TS,
+    headers: Map<String, String> = emptyMap(),
+    cors: Boolean = true,
+    live: Boolean = true,
+    variants: List<HlsPlaylist.Variant> = emptyList(),
+    drm: Boolean = false,
+  ) =
+    SourceInfo(
+      "ch",
+      null,
+      video,
+      audio,
+      1920,
+      1080,
+      remote = true,
+      kind = kind,
+      live = live,
+      url = "https://cdn.example/ch.m3u8",
+      headers = headers,
+      corsOpen = cors,
+      segmentFormat = segments,
+      variants = variants,
+      drm = drm,
+    )
+
+  @Test
+  fun `compatible HLS with CORS goes straight to the receiver`() {
+    val plan = Negotiator.plan(stream(SourceKind.HLS), hd) as CastPlan.Stream
+    assertThat(plan.proxied).isFalse()
+  }
+
+  @Test
+  fun `HLS that needs headers or lacks CORS goes through the phone`() {
+    val withHeaders = stream(SourceKind.HLS, headers = mapOf("User-Agent" to "VLC/3.0"))
+    assertThat((Negotiator.plan(withHeaders, hd) as CastPlan.Stream).proxied).isTrue()
+    assertThat(
+        (Negotiator.plan(stream(SourceKind.HLS, cors = false), hd) as CastPlan.Stream).proxied,
+      )
+      .isTrue()
+    assertThat(
+        (Negotiator.plan(stream(SourceKind.HLS), hd, forceConvert = true) as CastPlan.Stream)
+          .proxied,
+      )
+      .isTrue()
+  }
+
+  @Test
+  fun `a master playlist plays if any variant does`() {
+    val variants =
+      listOf(
+        HlsPlaylist.Variant("a", 8_000_000, 3840, 2160, listOf("hvc1.2.4.L153", "mp4a.40.2")),
+        HlsPlaylist.Variant("b", 3_000_000, 1280, 720, listOf("avc1.64001f", "mp4a.40.2")),
+      )
+    assertThat(Negotiator.plan(stream(SourceKind.HLS, video = Mime.HEVC, variants = variants), hd))
+      .isInstanceOf(CastPlan.Stream::class.java)
+  }
+
+  @Test
+  fun `TS-segment HLS with AC-3 is relayed with the audio converted, when the phone decodes it`() {
+    val source = stream(SourceKind.HLS, audio = Mime.AC3)
+    val plan = Negotiator.plan(source, hd, phoneDecodes = { it == Mime.AC3 }) as CastPlan.Relay
+    assertThat(plan.convertAudio).isTrue()
+    val noDecoder = Negotiator.plan(source, hd) as CastPlan.Relay
+    assertThat(noDecoder.convertAudio).isFalse()
+    assertThat(noDecoder.reasons.joinToString()).contains("may be silent")
+  }
+
+  @Test
+  fun `fMP4 HLS and DASH with unplayable audio can't be cast`() {
+    assertThat(
+        Negotiator.plan(
+          stream(SourceKind.HLS, audio = Mime.AC3, segments = SegmentFormat.FMP4),
+          hd,
+        ),
+      )
+      .isInstanceOf(CastPlan.Unsupported::class.java)
+    assertThat(Negotiator.plan(stream(SourceKind.DASH, audio = Mime.AC3, segments = null), hd))
+      .isInstanceOf(CastPlan.Unsupported::class.java)
+  }
+
+  @Test
+  fun `DRM streams can't be cast`() {
+    val plan = Negotiator.plan(stream(SourceKind.DASH, drm = true), hd)
+    assertThat(plan.reasons.single()).contains("DRM")
+  }
+
+  @Test
+  fun `a raw TS stream is always relayed, converting MP2 audio`() {
+    val source = stream(SourceKind.TS_STREAM, audio = Mime.MP2, segments = null)
+    val plan = Negotiator.plan(source, hd, phoneDecodes = { true }) as CastPlan.Relay
+    assertThat(plan.convertAudio).isTrue()
+    val aac = stream(SourceKind.TS_STREAM, segments = null)
+    assertThat((Negotiator.plan(aac, hd) as CastPlan.Relay).convertAudio).isFalse()
+  }
+
+  @Test
+  fun `MPEG-2 video in a TS stream can't be cast live`() {
+    val plan =
+      Negotiator.plan(stream(SourceKind.TS_STREAM, video = Mime.MPEG2_VIDEO, segments = null), hd)
+    assertThat(plan).isInstanceOf(CastPlan.Unsupported::class.java)
+    assertThat(plan.reasons.joinToString()).contains("MPEG-2")
+  }
 }

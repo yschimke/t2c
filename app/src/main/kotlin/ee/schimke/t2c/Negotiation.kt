@@ -21,6 +21,17 @@ object Mime {
   const val OPUS = "audio/opus"
   const val VORBIS = "audio/vorbis"
   const val FLAC = "audio/flac"
+  const val MP1 = "audio/mpeg-L1"
+  const val MP2 = "audio/mpeg-L2"
+  const val AC3 = "audio/ac3"
+  const val EAC3 = "audio/eac3"
+  const val DTS = "audio/vnd.dts"
+  const val MPEG2_VIDEO = "video/mpeg2"
+  const val MPEG4_VIDEO = "video/mp4v-es"
+
+  const val HLS = "application/x-mpegurl"
+  const val DASH = "application/dash+xml"
+  const val TS = "video/mp2t"
 
   /** What may go in each container the receiver takes, as Chrome's media stack accepts it. */
   val containerCodecs: Map<String, Set<String>> =
@@ -140,7 +151,36 @@ data class SourceInfo(
   val remote: Boolean = false,
   /** The bytes can be served with Range support (a known length and random access). */
   val seekable: Boolean = true,
+  val kind: SourceKind = SourceKind.FILE,
+  /** A live stream: no end, no seeking back past what the window keeps. */
+  val live: Boolean = false,
+  /** The URL the receiver or the phone fetches, after redirects (streams only). */
+  val url: String? = null,
+  /** Headers the origin wants, from the IPTV playlist; the receiver can't send them. */
+  val headers: Map<String, String> = emptyMap(),
+  /** The origin answers with `Access-Control-Allow-Origin`, so a receiver may fetch it itself. */
+  val corsOpen: Boolean = false,
+  /** HLS segments: TS (the relay can re-cut them) or fMP4. */
+  val segmentFormat: SegmentFormat? = null,
+  /** An adaptive stream's renditions: the receiver picks among those it plays. */
+  val variants: List<HlsPlaylist.Variant> = emptyList(),
+  /** DRM: neither the default receiver nor the phone can open it. */
+  val drm: Boolean = false,
 )
+
+enum class SourceKind {
+  /** A finite file or progressive download. */
+  FILE,
+  HLS,
+  DASH,
+  /** A transport stream with no end: HTTP (Xtream `…/live/…ts`), UDP or RTP multicast. */
+  TS_STREAM,
+}
+
+enum class SegmentFormat {
+  TS,
+  FMP4,
+}
 
 /** How the source gets to the receiver. */
 sealed interface CastPlan {
@@ -167,6 +207,18 @@ sealed interface CastPlan {
       get() = videoMime == null && audioMime == null && shortSide == null && frameRate == null
   }
 
+  /**
+   * An HLS or DASH stream the receiver fetches itself: from its origin, or through the phone when
+   * [proxied] (the origin wants headers, or doesn't allow cross-origin requests).
+   */
+  data class Stream(val proxied: Boolean, override val reasons: List<String>) : CastPlan
+
+  /**
+   * A transport stream the phone re-cuts into live HLS, keeping the video as it is, and converting
+   * the audio to AAC when [convertAudio].
+   */
+  data class Relay(val convertAudio: Boolean, override val reasons: List<String>) : CastPlan
+
   /** The receiver cannot show this at all. */
   data class Unsupported(override val reasons: List<String>) : CastPlan
 }
@@ -176,7 +228,10 @@ object Negotiator {
     source: SourceInfo,
     receiver: ReceiverCapabilities,
     forceConvert: Boolean = false,
+    phoneDecodes: (String) -> Boolean = { false },
   ): CastPlan {
+    if (source.kind != SourceKind.FILE)
+      return planStream(source, receiver, forceConvert, phoneDecodes)
     if (source.videoMime != null && !receiver.videoOut) {
       return CastPlan.Unsupported(listOf("${receiver.label} is a speaker: it has no video output"))
     }
@@ -262,6 +317,112 @@ object Negotiator {
     )
   }
 
+  private fun planStream(
+    source: SourceInfo,
+    receiver: ReceiverCapabilities,
+    forceProxy: Boolean,
+    phoneDecodes: (String) -> Boolean,
+  ): CastPlan {
+    val kind =
+      when (source.kind) {
+        SourceKind.HLS -> "HLS"
+        SourceKind.DASH -> "DASH"
+        else -> "The stream"
+      }
+    if (source.drm) return CastPlan.Unsupported(listOf("$kind is DRM-protected"))
+    if (source.videoMime != null && !receiver.videoOut) {
+      return CastPlan.Unsupported(listOf("${receiver.label} is a speaker: it has no video output"))
+    }
+    val videoOk = { v: String? -> v == null || v in receiver.videoCodecs }
+    val audioOk = { a: String? -> a == null || a in receiver.audioCodecs }
+
+    if (source.kind == SourceKind.HLS || source.kind == SourceKind.DASH) {
+      val variants =
+        source.variants.ifEmpty {
+          listOf(HlsPlaylist.Variant("", 0, source.width, source.height, emptyList()))
+        }
+      // Without CODECS (common in IPTV playlists) the probe's codecs stand for every variant.
+      val playable = variants.any {
+        val video = if (it.codecs.isEmpty()) source.videoMime else it.videoMime
+        val audio = if (it.codecs.isEmpty()) source.audioMime else it.audioMime
+        videoOk(video) && audioOk(audio)
+      }
+      if (playable) {
+        val proxied = forceProxy || source.headers.isNotEmpty() || !source.corsOpen
+        val why =
+          when {
+            forceProxy -> "routed through this phone, as asked"
+            source.headers.isNotEmpty() -> "through this phone, which adds the playlist's headers"
+            !source.corsOpen -> "through this phone: the origin doesn't allow cross-origin requests"
+            else -> "from its origin"
+          }
+        return CastPlan.Stream(
+          proxied,
+          listOf(
+            "${receiver.label} plays this $kind ${if (source.live) "live stream" else "stream"} $why",
+          ),
+        )
+      }
+      val reasons = mutableListOf<String>()
+      if (!videoOk(source.videoMime))
+        reasons += "${receiver.label} does not decode ${codecName(source.videoMime)} video"
+      if (!audioOk(source.audioMime))
+        reasons += "${receiver.label} does not decode ${codecName(source.audioMime)} audio"
+      if (
+        source.kind == SourceKind.HLS &&
+          source.segmentFormat == SegmentFormat.TS &&
+          videoOk(source.videoMime)
+      ) {
+        return relay(source, receiver, phoneDecodes, reasons)
+      }
+      if (source.kind == SourceKind.DASH || source.segmentFormat == SegmentFormat.FMP4) {
+        reasons += "t2c converts only the audio of TS streams, not fMP4 or DASH"
+      }
+      return CastPlan.Unsupported(reasons)
+    }
+
+    // A raw transport stream: the receiver only takes TS inside HLS, so the phone always re-cuts
+    // it.
+    val reasons = mutableListOf<String>()
+    if (!videoOk(source.videoMime)) {
+      reasons += "${receiver.label} does not decode ${codecName(source.videoMime)} video"
+      reasons += "t2c doesn't transcode live video; only audio"
+      return CastPlan.Unsupported(reasons)
+    }
+    val (long, short) = displaySides(source)
+    if (source.videoMime != null && long > 0) {
+      val maxLong = max(receiver.maxWidth, receiver.maxHeight)
+      val maxShort = min(receiver.maxWidth, receiver.maxHeight)
+      if (long > maxLong || short > maxShort) {
+        return CastPlan.Unsupported(
+          listOf(
+            "${long}×$short is larger than ${maxLong}×$maxShort, and t2c doesn't scale live video",
+          ),
+        )
+      }
+    }
+    return relay(source, receiver, phoneDecodes, reasons)
+  }
+
+  private fun relay(
+    source: SourceInfo,
+    receiver: ReceiverCapabilities,
+    phoneDecodes: (String) -> Boolean,
+    reasons: MutableList<String>,
+  ): CastPlan.Relay {
+    val audio = source.audioMime
+    val convert = audio != null && audio !in receiver.audioCodecs
+    reasons +=
+      "This phone re-cuts the ${if (source.live) "live " else ""}stream into HLS for the receiver"
+    if (convert && phoneDecodes(audio)) {
+      reasons += "${codecName(audio)} audio is converted to AAC on the phone"
+    } else if (convert) {
+      reasons +=
+        "This phone has no ${codecName(audio)} decoder: the audio goes as it is, and may be silent"
+    }
+    return CastPlan.Relay(convert && phoneDecodes(audio), reasons)
+  }
+
   /** The long and short sides of the picture as it is shown. */
   fun displaySides(source: SourceInfo): Pair<Int, Int> =
     max(source.width, source.height) to min(source.width, source.height)
@@ -278,8 +439,10 @@ object Negotiator {
       Mime.OPUS -> "Opus"
       Mime.VORBIS -> "Vorbis"
       Mime.FLAC -> "FLAC"
-      "audio/ac3" -> "Dolby Digital"
-      "audio/eac3" -> "Dolby Digital Plus"
+      Mime.AC3 -> "Dolby Digital"
+      Mime.EAC3 -> "Dolby Digital Plus"
+      Mime.MP2 -> "MP2"
+      Mime.MP1 -> "MP1"
       "audio/vnd.dts" -> "DTS"
       "video/mp4v-es" -> "MPEG-4 Part 2"
       "video/mpeg2" -> "MPEG-2"
@@ -296,6 +459,7 @@ object Negotiator {
       "video/x-msvideo" -> "AVI"
       "video/mp2ts" -> "MPEG-TS"
       "video/quicktime" -> "QuickTime"
+      Mime.TS -> "MPEG-TS"
       "video/3gpp" -> "3GP"
       null -> "An unknown container"
       else -> mime.substringAfter('/')

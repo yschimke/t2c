@@ -4,8 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import com.google.android.gms.cast.HlsSegmentFormat
+import com.google.android.gms.cast.HlsVideoSegmentFormat
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
@@ -15,6 +18,7 @@ import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
+import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
@@ -23,14 +27,17 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -38,6 +45,8 @@ enum class Stage {
   IDLE,
   PROBING,
   CONVERTING,
+  /** Re-cutting a transport stream into HLS: waiting for the first segments. */
+  RELAYING,
   LOADING,
   BUFFERING,
   PLAYING,
@@ -62,6 +71,11 @@ data class UiState(
   val mediaUrl: String? = null,
   val positionMs: Long = 0,
   val durationMs: Long = 0,
+  /** The channels of the IPTV playlist opened last. */
+  val channels: List<Channel> = emptyList(),
+  val channelsTitle: String? = null,
+  /** The relay's progress, while one runs: segments cut, input rate. */
+  val relay: String? = null,
 ) {
   val receiver: ReceiverCapabilities?
     get() = override ?: detected
@@ -86,6 +100,9 @@ object CastPipeline {
   private var job: Job? = null
   private var server: MediaHttpServer? = null
   private var publishedPath: String? = null
+  private var relayJob: Job? = null
+  private var relayInput: Closeable? = null
+  private val resolver by lazy { SourceResolver(context, ::multicastLock) }
 
   fun init(context: Context) {
     if (!::context.isInitialized) this.context = context.applicationContext
@@ -98,7 +115,16 @@ object CastPipeline {
     castContext.sessionManager.currentCastSession?.let(::onConnected)
   }
 
-  fun setSource(uri: Uri, intentType: String?) {
+  /**
+   * Opens what another app handed over, or a channel of a playlist: [headers] are the ones the
+   * playlist gave for it, [title] its channel name.
+   */
+  fun setSource(
+    uri: Uri,
+    intentType: String?,
+    headers: Map<String, String> = emptyMap(),
+    title: String? = null,
+  ) {
     if (uri == _state.value.sourceUri && _state.value.source != null) return
     cancelCast()
     _state.update {
@@ -106,17 +132,39 @@ object CastPipeline {
     }
     job = scope.launch {
       try {
-        val info = withContext(Dispatchers.IO) { SourceProbe.probe(context, uri, intentType) }
-        _state.update { it.copy(source = info, stage = Stage.IDLE) }
-        replan()
-        if (session != null) start()
+        val resolved =
+          withContext(Dispatchers.IO) { resolver.resolve(uri, intentType, headers, title) }
+        when (resolved) {
+          is Resolved.Channels ->
+            _state.update {
+              it.copy(
+                sourceUri = null,
+                channels = resolved.channels,
+                channelsTitle = resolved.title,
+                stage = Stage.IDLE,
+              )
+            }
+          is Resolved.Source -> {
+            _state.update { it.copy(source = resolved.info, stage = Stage.IDLE) }
+            replan()
+            if (session != null) start()
+          }
+        }
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.w(TAG, "Probe failed for $uri", e)
-        fail("Could not read the video: ${e.message ?: e.javaClass.simpleName}")
+        Log.w(TAG, "Could not open $uri", e)
+        fail("Could not open it: ${e.message ?: e.javaClass.simpleName}")
       }
     }
+  }
+
+  fun playChannel(channel: Channel) {
+    setSource(Uri.parse(channel.url), null, channel.headers, channel.name)
+  }
+
+  fun clearChannels() {
+    _state.update { it.copy(channels = emptyList(), channelsTitle = null) }
   }
 
   fun setOverride(receiver: ReceiverCapabilities?) {
@@ -179,7 +227,9 @@ object CastPipeline {
     when (plan) {
       is CastPlan.Unsupported -> throw IOException(plan.reasons.joinToString("; "))
       is CastPlan.Direct ->
-        if (source.remote) uri.toString()
+        if (source.remote && source.headers.isNotEmpty()) {
+          proxy(castSession, source, uri.toString())
+        } else if (source.remote) uri.toString()
         else {
           val pfd =
             withContext(Dispatchers.IO) { SourceProbe.openSeekable(context, uri) }
@@ -191,6 +241,10 @@ object CastPipeline {
             source.title,
           )
         }
+      is CastPlan.Stream ->
+        if (plan.proxied) proxy(castSession, source, source.url ?: uri.toString())
+        else source.url ?: uri.toString()
+      is CastPlan.Relay -> relay(castSession, source, plan)
       is CastPlan.Convert -> {
         _state.update { it.copy(stage = Stage.CONVERTING, progress = null) }
         CastService.start(context, source.title, _state.value.deviceName)
@@ -219,20 +273,130 @@ object CastPipeline {
     title: String,
     fileName: String,
   ): String {
-    val server = server ?: withContext(Dispatchers.IO) { MediaHttpServer() }.also { server = it }
+    val server = ensureServer()
     publishedPath?.let(server::unpublish)
     val path = server.publish(media, fileName)
     publishedPath = path
+    CastService.start(context, title, _state.value.deviceName)
+    return baseUrl(castSession) + path
+  }
+
+  private suspend fun ensureServer(): MediaHttpServer =
+    server ?: withContext(Dispatchers.IO) { MediaHttpServer() }.also { server = it }
+
+  private suspend fun baseUrl(castSession: CastSession): String {
     val host =
       withContext(Dispatchers.IO) { localAddressFacing(castSession) }
         ?: throw IOException("This phone has no address on the receiver's network")
-    CastService.start(context, title, _state.value.deviceName)
-    return "http://${host.hostAddress}:${server.port}$path"
+    return "http://${host.hostAddress}:${ensureServer().port}"
   }
+
+  /** The receiver fetches [url] through the phone, which adds the headers and CORS. */
+  private suspend fun proxy(castSession: CastSession, source: SourceInfo, url: String): String {
+    val prefix = ensureServer().publish(StreamProxy(Origin(source.headers)).handler)
+    publishedPath = prefix
+    CastService.start(context, source.title, _state.value.deviceName)
+    return baseUrl(castSession) + prefix + StreamProxy.pathFor(url)
+  }
+
+  /**
+   * Re-cuts the source's transport stream into live HLS on the phone and returns its playlist, once
+   * the first few segments are ready.
+   */
+  private suspend fun relay(
+    castSession: CastSession,
+    source: SourceInfo,
+    plan: CastPlan.Relay,
+  ): String {
+    _state.update { it.copy(stage = Stage.RELAYING, relay = "Connecting…", progress = null) }
+    CastService.start(context, source.title, _state.value.deviceName)
+    val receiver = _state.value.receiver ?: ReceiverCapabilities.HD_H264
+    val raw = withContext(Dispatchers.IO) { resolver.openTs(source, receiver) }
+    relayInput = raw
+    val received = AtomicLong()
+    val input =
+      BufferedInputStream(CountingInputStream(raw) { received.addAndGet(it.toLong()) }, 256 * 1024)
+    input.mark(8 * 1024 * 1024)
+    val layout =
+      withContext(Dispatchers.IO) { TsProbe.probe(input).also { input.reset() } }
+        ?: throw IOException("No MPEG-TS program in the stream")
+    val converter =
+      if (plan.convertAudio && layout.audioMime != null) LiveAudioConverter(layout.audioMime)
+      else null
+    val hls = LiveHls(File(context.cacheDir, "live"), keepAll = !source.live)
+    val segmenter = TsSegmenter(layout, hls, converter)
+    relayJob =
+      scope.launch(Dispatchers.IO) {
+        try {
+          val packet = ByteArray(Ts.PACKET)
+          val reader = TsPacketReader(input)
+          while (isActive && reader.next(packet)) segmenter.feed(packet)
+          if (isActive) segmenter.finish()
+        } catch (e: Exception) {
+          if (isActive) {
+            hls.failure = e
+            Log.w(TAG, "Relay stopped", e)
+            withContext(Dispatchers.Main) {
+              fail("The stream stopped: ${e.message ?: e.javaClass.simpleName}")
+            }
+          }
+        } finally {
+          converter?.close()
+          runCatching { input.close() }
+        }
+      }
+    // Report the relay's progress for as long as it runs.
+    scope.launch {
+      var last = received.get()
+      while (relayJob?.isActive == true) {
+        delay(2000)
+        val now = received.get()
+        val mbps = (now - last) * 8 / 2.0 / 1_000_000
+        last = now
+        _state.update {
+          it.copy(relay = "%d segments · %.1f Mbit/s in".format(hls.segmentCount, mbps))
+        }
+      }
+    }
+
+    val deadline = System.currentTimeMillis() + 45_000
+    while (hls.segmentCount < 3 && !hls.ended) {
+      hls.failure?.let { throw IOException(it.message ?: "The stream stopped", it) }
+      if (System.currentTimeMillis() > deadline) {
+        throw IOException("No video keyframes arrived from the stream within 45 s")
+      }
+      delay(250)
+    }
+    val prefix = ensureServer().publish(hls.handler)
+    publishedPath = prefix
+    return baseUrl(castSession) + prefix + "live.m3u8"
+  }
+
+  private fun multicastLock(): AutoCloseable? =
+    try {
+      val wifi = context.getSystemService(WifiManager::class.java)
+      val lock = wifi.createMulticastLock("t2c:iptv").apply { acquire() }
+      AutoCloseable { if (lock.isHeld) lock.release() }
+    } catch (e: SecurityException) {
+      null
+    }
 
   private fun load(castSession: CastSession, url: String, source: SourceInfo, plan: CastPlan) {
     val client = castSession.remoteMediaClient ?: throw IOException("The receiver is not ready")
-    val contentType = if (plan is CastPlan.Direct) source.containerMime ?: Mime.MP4 else Mime.MP4
+    val contentType =
+      when (plan) {
+        is CastPlan.Relay -> Mime.HLS
+        is CastPlan.Stream -> if (source.kind == SourceKind.DASH) Mime.DASH else Mime.HLS
+        is CastPlan.Direct -> source.containerMime ?: Mime.MP4
+        else -> Mime.MP4
+      }
+    val live = source.live || plan is CastPlan.Relay
+    val segments =
+      when {
+        plan is CastPlan.Relay -> SegmentFormat.TS
+        plan is CastPlan.Stream && source.kind == SourceKind.HLS -> source.segmentFormat
+        else -> null
+      }
     val metadata =
       MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
         putString(MediaMetadata.KEY_TITLE, source.title)
@@ -241,9 +405,22 @@ object CastPipeline {
       MediaInfo.Builder(url)
         .setContentUrl(url)
         .setContentType(contentType)
-        .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+        .setStreamType(if (live) MediaInfo.STREAM_TYPE_LIVE else MediaInfo.STREAM_TYPE_BUFFERED)
         .setMetadata(metadata)
-        .apply { source.durationMs?.let(::setStreamDuration) }
+        .apply {
+          if (!live) source.durationMs?.let(::setStreamDuration)
+          when (segments) {
+            SegmentFormat.TS -> {
+              setHlsSegmentFormat(HlsSegmentFormat.TS)
+              setHlsVideoSegmentFormat(HlsVideoSegmentFormat.MPEG2_TS)
+            }
+            SegmentFormat.FMP4 -> {
+              setHlsSegmentFormat(HlsSegmentFormat.FMP4)
+              setHlsVideoSegmentFormat(HlsVideoSegmentFormat.FMP4)
+            }
+            null -> {}
+          }
+        }
         .build()
     client
       .load(MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).build())
@@ -265,8 +442,9 @@ object CastPipeline {
       val source = s.source
       s.copy(
         plan =
-          if (receiver != null && source != null) Negotiator.plan(source, receiver, s.forceConvert)
-          else null,
+          if (receiver != null && source != null) {
+            Negotiator.plan(source, receiver, s.forceConvert, PhoneCodecs::canDecode)
+          } else null,
       )
     }
   }
@@ -305,11 +483,16 @@ object CastPipeline {
   private fun cancelCast() {
     job?.cancel()
     job = null
+    relayJob?.cancel()
+    relayJob = null
+    // Unblocks a relay waiting on the network.
+    relayInput?.let { input -> scope.launch(Dispatchers.IO) { runCatching { input.close() } } }
+    relayInput = null
     server?.close()
     server = null
     publishedPath = null
     CastService.stop(context)
-    _state.update { it.copy(mediaUrl = null, positionMs = 0, durationMs = 0) }
+    _state.update { it.copy(mediaUrl = null, positionMs = 0, durationMs = 0, relay = null) }
   }
 
   private fun fail(message: String) {

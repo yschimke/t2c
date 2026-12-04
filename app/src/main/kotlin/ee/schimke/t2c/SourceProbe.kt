@@ -14,7 +14,12 @@ import android.webkit.MimeTypeMap
 object SourceProbe {
   fun isRemote(uri: Uri) = uri.scheme == "http" || uri.scheme == "https"
 
-  fun probe(context: Context, uri: Uri, intentType: String?): SourceInfo {
+  fun probe(
+    context: Context,
+    uri: Uri,
+    intentType: String?,
+    headers: Map<String, String> = emptyMap(),
+  ): SourceInfo {
     val remote = isRemote(uri)
     var videoMime: String? = null
     var audioMime: String? = null
@@ -27,7 +32,7 @@ object SourceProbe {
 
     val extractor = MediaExtractor()
     try {
-      if (remote) extractor.setDataSource(uri.toString(), emptyMap())
+      if (remote) extractor.setDataSource(uri.toString(), headers)
       else extractor.setDataSource(context, uri, null)
       for (i in 0 until extractor.trackCount) {
         val format = extractor.getTrackFormat(i)
@@ -56,7 +61,7 @@ object SourceProbe {
     val retriever = MediaMetadataRetriever()
     var container: String? = null
     try {
-      if (remote) retriever.setDataSource(uri.toString(), emptyMap())
+      if (remote) retriever.setDataSource(uri.toString(), headers)
       else retriever.setDataSource(context, uri)
       container = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
       if (frameRate == null) {

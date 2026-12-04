@@ -71,14 +71,43 @@ class ByteArrayMedia(private val bytes: ByteArray, override val mimeType: String
     bytes.inputStream(offset.toInt(), bytes.size - offset.toInt())
 }
 
+/** How a [RouteHandler] answers a request. */
+sealed interface Reply {
+  /** Range-capable bytes; closed after the response when [closeAfter] and it is Closeable. */
+  data class Media(val media: ServedMedia, val closeAfter: Boolean = true) : Reply
+
+  data class Bytes(
+    val bytes: ByteArray,
+    val contentType: String,
+    val headers: Map<String, String> = emptyMap(),
+  ) : Reply
+
+  /** A body of [length] bytes, or of unknown length (sent until the stream ends) when null. */
+  data class Stream(
+    val status: Int,
+    val headers: Map<String, String>,
+    val length: Long?,
+    val body: InputStream,
+  ) : Reply
+
+  data class Status(val status: Int) : Reply
+}
+
+/** Answers requests under a published prefix; null for 404. */
+fun interface RouteHandler {
+  fun handle(subPath: String, request: MediaHttpServer.Request): Reply?
+}
+
 /**
  * A small HTTP/1.1 server for the cast receiver to fetch media from: GET and HEAD with single byte
  * ranges (the receiver seeks with them), keep-alive, and the CORS headers a receiver's player
- * wants. Each published media gets a random path, so another host on the network cannot guess it.
+ * wants. Media and handlers each get a random path prefix, so another host on the network cannot
+ * guess them.
  */
 class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeable {
   private val serverSocket = ServerSocket(port, 50, bindAddress)
   private val media = ConcurrentHashMap<String, ServedMedia>()
+  private val handlers = ConcurrentHashMap<String, RouteHandler>()
   private val random = SecureRandom()
   private val pool: ExecutorService = Executors.newCachedThreadPool { r ->
     Thread(r, "cast-http").apply { isDaemon = true }
@@ -93,16 +122,28 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
     pool.execute(::acceptLoop)
   }
 
+  private fun token() = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
+
   /** Serve [served] and return its path, such as `/m/3f…/movie.mp4`. */
   fun publish(served: ServedMedia, fileName: String): String {
-    val token = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
-    val path = "/m/$token/" + URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+    val path = "/m/${token()}/" + URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
     media[path] = served
     return path
   }
 
+  /** Route everything under the returned prefix (`/h/<token>/`) to [handler]. */
+  fun publish(handler: RouteHandler): String {
+    val token = token()
+    handlers[token] = handler
+    return "/h/$token/"
+  }
+
   fun unpublish(path: String) {
-    (media.remove(path) as? Closeable)?.close()
+    if (path.startsWith("/h/")) {
+      handlers.remove(path.removePrefix("/h/").substringBefore('/'))
+    } else {
+      (media.remove(path) as? Closeable)?.close()
+    }
   }
 
   override fun close() {
@@ -110,6 +151,7 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
     serverSocket.close()
     pool.shutdownNow()
     media.keys.toList().forEach(::unpublish)
+    handlers.clear()
   }
 
   private fun acceptLoop() {
@@ -143,10 +185,14 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
     }
   }
 
-  internal data class Request(
+  data class Request(
     val method: String,
+    /** The path, without the query. */
     val path: String,
+    /** The request target as sent: path and query. */
+    val target: String,
     val version: String,
+    /** Header names in lower case. */
     val headers: Map<String, String>,
   )
 
@@ -165,7 +211,7 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
       if (colon > 0)
         headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
     }
-    return Request(parts[0], parts[1].substringBefore('?'), parts[2], headers)
+    return Request(parts[0], parts[1].substringBefore('?'), parts[1], parts[2], headers)
   }
 
   private fun readLine(input: InputStream): String? {
@@ -192,24 +238,72 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
     }
 
     if (request.method == "OPTIONS") {
-      writeHead(out, 204, "No Content", base + ("Content-Length" to "0"))
+      writeHead(out, 204, base + ("Content-Length" to "0"))
       return keepAlive
     }
     if (request.method != "GET" && request.method != "HEAD") {
-      writeHead(
-        out,
-        405,
-        "Method Not Allowed",
-        base + mapOf("Allow" to "GET, HEAD, OPTIONS", "Content-Length" to "0"),
-      )
-      return keepAlive
-    }
-    val served = media[request.path]
-    if (served == null) {
-      writeHead(out, 404, "Not Found", base + ("Content-Length" to "0"))
+      writeHead(out, 405, base + mapOf("Allow" to "GET, HEAD, OPTIONS", "Content-Length" to "0"))
       return keepAlive
     }
 
+    val reply: Reply =
+      media[request.path]?.let { Reply.Media(it, closeAfter = false) }
+        ?: handlerReply(request)
+        ?: Reply.Status(404)
+    return when (reply) {
+      is Reply.Media ->
+        try {
+          sendMedia(request, reply.media, base, out, keepAlive)
+        } finally {
+          if (reply.closeAfter) (reply.media as? Closeable)?.close()
+        }
+      is Reply.Bytes ->
+        sendMedia(
+          request,
+          ByteArrayMedia(reply.bytes, reply.contentType),
+          base + reply.headers,
+          out,
+          keepAlive,
+        )
+      is Reply.Status -> {
+        writeHead(out, reply.status, base + ("Content-Length" to "0"))
+        keepAlive
+      }
+      is Reply.Stream ->
+        reply.body.use { body ->
+          val known = reply.length
+          val headers =
+            base +
+              reply.headers +
+              (if (known != null) mapOf("Content-Length" to "$known")
+              else mapOf("Connection" to "close"))
+          writeHead(out, reply.status, headers)
+          if (request.method == "GET") {
+            if (known != null) copy(body, out, known) else body.copyTo(out, 64 * 1024)
+          }
+          keepAlive && known != null
+        }
+    }
+  }
+
+  private fun handlerReply(request: Request): Reply? {
+    if (!request.path.startsWith("/h/")) return null
+    val rest = request.target.removePrefix("/h/")
+    val handler = handlers[rest.substringBefore('/')] ?: return null
+    return try {
+      handler.handle(rest.substringAfter('/', ""), request)
+    } catch (e: IOException) {
+      Reply.Status(502)
+    }
+  }
+
+  private fun sendMedia(
+    request: Request,
+    served: ServedMedia,
+    base: Map<String, String>,
+    out: OutputStream,
+    keepAlive: Boolean,
+  ): Boolean {
     val length = served.length
     val headers = base + mapOf("Content-Type" to served.mimeType, "Accept-Ranges" to "bytes")
     val range = request.headers["range"]?.let { parseRange(it, length) }
@@ -217,7 +311,6 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
       writeHead(
         out,
         416,
-        "Range Not Satisfiable",
         headers + mapOf("Content-Range" to "bytes */$length", "Content-Length" to "0"),
       )
       return keepAlive
@@ -229,12 +322,11 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
       writeHead(
         out,
         206,
-        "Partial Content",
         headers +
           mapOf("Content-Range" to "bytes $start-$end/$length", "Content-Length" to "$count"),
       )
     } else {
-      writeHead(out, 200, "OK", headers + ("Content-Length" to "$count"))
+      writeHead(out, 200, headers + ("Content-Length" to "$count"))
     }
     if (request.method == "GET" && count > 0) {
       served.open(start).use { copy(it, out, count) }
@@ -242,14 +334,9 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
     return keepAlive
   }
 
-  private fun writeHead(
-    out: OutputStream,
-    code: Int,
-    reason: String,
-    headers: Map<String, String>,
-  ) {
+  private fun writeHead(out: OutputStream, code: Int, headers: Map<String, String>) {
     val head = buildString {
-      append("HTTP/1.1 $code $reason\r\n")
+      append("HTTP/1.1 $code ${REASONS[code] ?: "Status"}\r\n")
       headers.forEach { (k, v) -> append("$k: $v\r\n") }
       append("\r\n")
     }
@@ -269,6 +356,19 @@ class MediaHttpServer(bindAddress: InetAddress? = null, port: Int = 0) : Closeab
 
   companion object {
     private val UNSATISFIABLE = -1L to -1L
+    private val REASONS =
+      mapOf(
+        200 to "OK",
+        204 to "No Content",
+        206 to "Partial Content",
+        403 to "Forbidden",
+        404 to "Not Found",
+        405 to "Method Not Allowed",
+        416 to "Range Not Satisfiable",
+        500 to "Internal Server Error",
+        502 to "Bad Gateway",
+        503 to "Service Unavailable",
+      )
 
     /**
      * The one range `bytes=a-b`, `bytes=a-` or `bytes=-n` asks for, as inclusive offsets; null to
