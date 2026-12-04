@@ -12,16 +12,22 @@ import ee.schimke.t2c.SourceKind
 import ee.schimke.t2c.TsProbe
 import java.io.BufferedInputStream
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.rules.Timeout
 
 /** Runs the real ffmpeg and ffprobe (CI installs them); skipped where they aren't installed. */
 class FfmpegTest {
   @get:Rule val temp = TemporaryFolder()
+  /** A hung process or socket fails the test with the stuck thread's stack, not the build. */
+  @get:Rule
+  val timeout: Timeout =
+    Timeout.builder().withTimeout(2, TimeUnit.MINUTES).withLookingForStuckThread(true).build()
 
   @Before fun needsFfmpeg() = assumeTrue("ffmpeg isn't installed", Ffmpeg.available)
 
