@@ -65,7 +65,19 @@ data class ReceiverCapabilities(
    */
   val screenWidth: Int? = null,
   val screenHeight: Int? = null,
+  /**
+   * Codecs decoded only up to 1080p, though the receiver takes more in others: on 4K Chromecasts,
+   * H.264 and VP8 stop at 1080p60, and only HEVC, VP9 and AV1 go to 4K.
+   */
+  val hdOnlyCodecs: Set<String> = emptySet(),
 ) {
+  /** The largest long and short sides the receiver decodes in [codec]. */
+  fun maxSides(codec: String?): Pair<Int, Int> {
+    val long = max(maxWidth, maxHeight)
+    val short = min(maxWidth, maxHeight)
+    return if (codec in hdOnlyCodecs) min(long, 1920) to min(short, 1080) else long to short
+  }
+
   val screenLong: Int?
     get() =
       if (screenWidth != null && screenHeight != null) max(screenWidth, screenHeight) else null
@@ -105,6 +117,7 @@ data class ReceiverCapabilities(
         videoCodecs = setOf(Mime.AVC, Mime.HEVC, Mime.VP8, Mime.VP9),
         maxWidth = 3840,
         maxHeight = 2160,
+        hdOnlyCodecs = setOf(Mime.AVC, Mime.VP8),
       )
 
     val UHD_AV1 = UHD.copy(label = "4K HEVC/VP9/AV1", videoCodecs = UHD.videoCodecs + Mime.AV1)
@@ -280,14 +293,17 @@ object Negotiator {
 
     val reasons = mutableListOf<String>()
     val (long, short) = displaySides(source)
-    val maxLong = max(receiver.maxWidth, receiver.maxHeight)
-    val maxShort = min(receiver.maxWidth, receiver.maxHeight)
-
     val video = source.videoMime
+    val (maxLong, maxShort) = receiver.maxSides(video)
+
     val videoCodecOk = video == null || video in receiver.videoCodecs
     if (!videoCodecOk) reasons += "${receiver.label} does not decode ${codecName(video)}"
     val sizeOk = video == null || (long <= maxLong && short <= maxShort)
-    if (!sizeOk) reasons += "${long}×$short is larger than ${maxLong}×$maxShort"
+    if (!sizeOk) {
+      reasons +=
+        "${long}×$short is larger than ${maxLong}×$maxShort" +
+          if (video in receiver.hdOnlyCodecs) " in ${codecName(video)}" else ""
+    }
     val fpsOk = source.frameRate == null || source.frameRate <= receiver.maxFrameRate + 0.5f
     if (!fpsOk) reasons += "${source.frameRate.roundToInt()} fps is over ${receiver.maxFrameRate}"
     val hdrOk = !source.hdr || receiver.hdr
@@ -337,9 +353,10 @@ object Negotiator {
       }
     // When the video is re-encoded anyway, aim at the receiver's panel if it has one: encoding
     // pixels the screen can't show only costs time and bandwidth.
-    val fitLong = receiver.screenLong?.takeIf { reencodeVideo }?.let { min(it, maxLong) } ?: maxLong
+    val (outLong, outShort) = receiver.maxSides(targetVideo ?: video)
+    val fitLong = receiver.screenLong?.takeIf { reencodeVideo }?.let { min(it, outLong) } ?: outLong
     val fitShort =
-      receiver.screenShort?.takeIf { reencodeVideo }?.let { min(it, maxShort) } ?: maxShort
+      receiver.screenShort?.takeIf { reencodeVideo }?.let { min(it, outShort) } ?: outShort
     val targetShort =
       if (video != null && (long > fitLong || short > fitShort)) {
         val scale = min(fitLong.toDouble() / long, fitShort.toDouble() / short)
@@ -388,11 +405,43 @@ object Negotiator {
         source.variants.ifEmpty {
           listOf(HlsPlaylist.Variant("", 0, source.width, source.height, emptyList()))
         }
-      val playable = variants.filter { variantPlays(it, source, receiver, checkSize = false) }
+      val plays = { v: HlsPlaylist.Variant, size: Boolean ->
+        variantPlays(v, source, receiver, size)
+      }
+      val playable: List<HlsPlaylist.Variant>
+      val fitting: List<HlsPlaylist.Variant>
+      if (source.kind == SourceKind.DASH) {
+        // A DASH representation is one track: it plays if some video representation and some
+        // audio one do, each in its own adaptation set.
+        val video = variants.filter {
+          it.videoMime != null || (it.codecs.isEmpty() && source.videoMime != null)
+        }
+        val audio = variants.filter {
+          it.audioMime != null || (it.codecs.isEmpty() && source.audioMime != null)
+        }
+        val decodes =
+          (video.isEmpty() || video.any { plays(it, false) }) &&
+            (audio.isEmpty() || audio.any { plays(it, false) })
+        val fits = video.isEmpty() || video.any { plays(it, true) }
+        playable = if (decodes) variants else emptyList()
+        fitting = if (decodes && fits) variants else emptyList()
+      } else {
+        playable = variants.filter { plays(it, false) }
+        fitting = playable.filter { plays(it, true) }
+      }
+      if (playable.isNotEmpty() && fitting.isEmpty()) {
+        val (maxLong, maxShort) = receiver.maxSides(source.videoMime)
+        return CastPlan.Unsupported(
+          listOf(
+            "Every rendition is larger than the ${maxLong}×$maxShort ${receiver.label} takes, " +
+              "and t2c doesn't scale streams",
+            "If the receiver plays more, pick a bigger profile under Decodes",
+          ),
+        )
+      }
       if (playable.isNotEmpty()) {
         // Renditions it can't decode, or bigger than it shows: the receiver picks by bandwidth
         // alone, so the phone hands it a master playlist without them.
-        val fitting = playable.filter { variantPlays(it, source, receiver, checkSize = true) }
         val onlyFitting =
           source.kind == SourceKind.HLS &&
             fitting.isNotEmpty() &&
@@ -446,8 +495,7 @@ object Negotiator {
     }
     val (long, short) = displaySides(source)
     if (source.videoMime != null && long > 0) {
-      val maxLong = max(receiver.maxWidth, receiver.maxHeight)
-      val maxShort = min(receiver.maxWidth, receiver.maxHeight)
+      val (maxLong, maxShort) = receiver.maxSides(source.videoMime)
       if (long > maxLong || short > maxShort) {
         return CastPlan.Unsupported(
           listOf(
@@ -493,10 +541,9 @@ object Negotiator {
     if (video != null && video !in receiver.videoCodecs) return false
     if (audio != null && audio !in receiver.audioCodecs) return false
     if (!checkSize || variant.width <= 0 || variant.height <= 0) return true
-    val long = max(variant.width, variant.height)
-    val short = min(variant.width, variant.height)
-    return long <= max(receiver.maxWidth, receiver.maxHeight) &&
-      short <= min(receiver.maxWidth, receiver.maxHeight)
+    val (maxLong, maxShort) = receiver.maxSides(video)
+    return max(variant.width, variant.height) <= maxLong &&
+      min(variant.width, variant.height) <= maxShort
   }
 
   /**

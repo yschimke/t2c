@@ -154,4 +154,48 @@ class TsRelayTest {
     assertThat(playlist.lines().count { it.startsWith("#EXTINF:2.500,") }).isEqualTo(12)
     dir.deleteRecursively()
   }
+
+  @Test
+  fun `a PCR on the audio PID survives the audio being converted`() {
+    val stream = SyntheticTs.stream(4)
+    val probed = TsProbe.probe(ByteArrayInputStream(stream))!!
+    val layout = probed.copy(program = probed.program.copy(pcrPid = SyntheticTs.AUDIO_PID))
+    val converter =
+      object : AudioConverter {
+        override fun convert(pts: Long?, payload: ByteArray) =
+          listOf((pts ?: 0) to (Ts.adtsHeader(10, 48000, 2) + ByteArray(10)))
+
+        override fun close() {}
+      }
+    val sink = Collect()
+    val segmenter = TsSegmenter(layout, sink, converter)
+    var pcr = 0L
+    for (p in SyntheticTs.packets(stream)) {
+      if (Ts.pid(p) == SyntheticTs.AUDIO_PID && Ts.unitStart(p)) {
+        // A PCR-only packet ahead of each audio PES, as a radio or audio-clocked head-end sends.
+        val clock = ByteArray(Ts.PACKET) { 0xff.toByte() }
+        clock[0] = Ts.SYNC.toByte()
+        clock[1] = (SyntheticTs.AUDIO_PID shr 8).toByte()
+        clock[2] = SyntheticTs.AUDIO_PID.toByte()
+        clock[3] = 0x20
+        clock[4] = 183.toByte()
+        clock[5] = 0x10
+        val base = pcr++ * 2160
+        clock[6] = (base shr 25).toByte()
+        clock[7] = (base shr 17).toByte()
+        clock[8] = (base shr 9).toByte()
+        clock[9] = (base shr 1).toByte()
+        clock[10] = ((base shl 7).toInt() or 0x7e).toByte()
+        clock[11] = 0
+        segmenter.feed(clock)
+      }
+      segmenter.feed(p)
+    }
+    segmenter.finish()
+    val out = sink.segments.flatMap { SyntheticTs.packets(it.first) }
+    val clocks = out.filter { Ts.pid(it) == SyntheticTs.AUDIO_PID && Ts.hasPcr(it) }
+    assertThat(clocks).isNotEmpty()
+    // No payload in them, so they don't move the continuity counter.
+    assertThat(clocks.all { (it[3].toInt() shr 4) and 3 == 2 }).isTrue()
+  }
 }

@@ -124,7 +124,11 @@ class TsSegmenter(
       }
       audio != null && pid == audio.pid -> {
         if (video == null && Ts.unitStart(p)) onTimedStart(p, keyframe = true)
-        if (converter != null) collectAudio(p) else append(p)
+        if (converter != null) {
+          // The source's audio packets are replaced, but the clock they may carry must stay.
+          if (pid == pcrPid) Ts.pcrOnlyPacket(p, cc)?.let(::append)
+          collectAudio(p)
+        } else append(p)
       }
       pid == pcrPid -> append(p)
     }

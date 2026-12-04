@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  IPTV panels, M3U lists and multicast gateways are mostly plain http, and a video another app
+  hands over may be too: the phone fetches them itself (to probe, proxy, relay or transcode), so
+  cleartext must be allowed. The receiver fetches from the phone over http on the LAN as well.
+-->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration" />
+</network-security-config>

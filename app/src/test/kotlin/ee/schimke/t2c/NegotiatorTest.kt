@@ -358,4 +358,55 @@ class NegotiatorTest {
     assertThat(Negotiator.videoBitrate(source(width = 320, height = 240), tiny))
       .isEqualTo(1_500_000)
   }
+
+  @Test
+  fun `4K H264 is re-encoded to HEVC for a Chromecast Ultra, whose H264 stops at 1080p`() {
+    val ultra = ReceiverCapabilities.forModel("Chromecast Ultra", true)
+    val plan = Negotiator.plan(source(width = 3840, height = 2160), ultra) as CastPlan.Convert
+    assertThat(plan.videoMime).isEqualTo(Mime.HEVC)
+    assertThat(plan.shortSide).isNull() // HEVC takes the full 4K.
+    assertThat(Negotiator.plan(source(video = Mime.HEVC, width = 3840, height = 2160), ultra))
+      .isInstanceOf(CastPlan.Direct::class.java)
+  }
+
+  private fun stream(kind: SourceKind, vararg variants: HlsPlaylist.Variant) =
+    SourceInfo(
+      "tv",
+      null,
+      null,
+      null,
+      0,
+      0,
+      kind = kind,
+      variants = variants.toList(),
+      corsOpen = true,
+      remote = true,
+    )
+
+  @Test
+  fun `HLS with only renditions too big for the receiver is refused, not sent`() {
+    val plan =
+      Negotiator.plan(
+        stream(
+          SourceKind.HLS,
+          HlsPlaylist.Variant("u", 20_000_000, 3840, 2160, listOf("avc1.640033", "mp4a.40.2")),
+        ),
+        hd,
+      )
+    assertThat(plan).isInstanceOf(CastPlan.Unsupported::class.java)
+  }
+
+  @Test
+  fun `DASH plays only when some video and some audio representation both decode`() {
+    val aac = HlsPlaylist.Variant("", 128_000, 0, 0, listOf("mp4a.40.2"))
+    val hevc = HlsPlaylist.Variant("", 4_000_000, 1920, 1080, listOf("hvc1.1.6.L120.90"))
+    val avc = HlsPlaylist.Variant("", 4_000_000, 1920, 1080, listOf("avc1.640028"))
+    val ac3 = HlsPlaylist.Variant("", 384_000, 0, 0, listOf("ac-3"))
+    assertThat(Negotiator.plan(stream(SourceKind.DASH, hevc, aac), hd))
+      .isInstanceOf(CastPlan.Unsupported::class.java)
+    assertThat(Negotiator.plan(stream(SourceKind.DASH, avc, ac3), hd))
+      .isInstanceOf(CastPlan.Unsupported::class.java)
+    assertThat(Negotiator.plan(stream(SourceKind.DASH, hevc, avc, aac, ac3), hd))
+      .isInstanceOf(CastPlan.Stream::class.java)
+  }
 }

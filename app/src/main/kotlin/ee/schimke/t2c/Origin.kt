@@ -190,6 +190,8 @@ class StreamProxy(
 
     private val URI_ATTRIBUTE = Regex("""URI="([^"]*)"""")
     private val BASE_URL = Regex("""<BaseURL>""", RegexOption.IGNORE_CASE)
+    private val ROOTED_BASE_URL =
+      Regex("""(<BaseURL\b[^>]*>\s*)(/[^<]*?)(\s*</BaseURL>)""", RegexOption.IGNORE_CASE)
     private val MPD_OPEN = Regex("""<MPD\b[^>]*>""")
 
     /**
@@ -212,12 +214,18 @@ class StreamProxy(
               else -> resolveUrl(manifestUrl, trimmed)
             }
           }
-        } else if (!BASE_URL.containsMatchIn(manifest)) {
+        } else if (BASE_URL.containsMatchIn(manifest)) {
+          // A root- or protocol-relative BaseURL would resolve against the phone, outside the
+          // proxy's path: make it absolute against where the manifest came from.
+          ROOTED_BASE_URL.replace(manifest) {
+            it.groupValues[1] + resolveUrl(manifestUrl, it.groupValues[2]) + it.groupValues[3]
+          }
+        } else {
           val base = manifestUrl.substringBefore('?').substringBeforeLast('/') + "/"
           MPD_OPEN.find(manifest)?.let {
             manifest.replaceRange(it.range.last + 1, it.range.last + 1, "<BaseURL>$base</BaseURL>")
           } ?: manifest
-        } else manifest
+        }
       return ABSOLUTE.replace(absolute) { m ->
         if (m.groupValues[1].isNotEmpty()) m.value else "$prefix${m.groupValues[2]}/"
       }

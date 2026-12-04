@@ -9,10 +9,20 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
+import androidx.media3.common.util.Clock
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.effect.FrameDropEffect
+import androidx.media3.effect.GlEffect
+import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.ScaleAndRotateTransformation
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultAssetLoaderFactory
+import androidx.media3.transformer.DefaultDecoderFactory
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -66,6 +76,7 @@ class Transcoder(private val context: Context) {
             .setEnableFallback(true)
             .build(),
         )
+    if (info.headers.isNotEmpty()) builder.setAssetLoaderFactory(headerAwareLoader(info.headers))
     plan.videoMime?.let(builder::setVideoMimeType)
     plan.audioMime?.let(builder::setAudioMimeType)
     val transformer =
@@ -94,6 +105,10 @@ class Transcoder(private val context: Context) {
       buildList<Effect> {
         plan.frameRate?.let { add(FrameDropEffect.createDefaultFrameDropEffect(it.toFloat())) }
         plan.shortSide?.let { add(Presentation.createForShortSide(it)) }
+        // Transformer copies video whose format already matches the target, so "Always
+        // transcode" of H.264 to H.264 would change nothing: an effect that is never a no-op makes
+        // it decode and encode.
+        if (plan.videoMime != null && isEmpty()) add(ForceReencode)
       }
     val item =
       EditedMediaItem.Builder(MediaItem.fromUri(source))
@@ -140,7 +155,36 @@ class Transcoder(private val context: Context) {
     }
   }
 
+  /** Reads the source with the headers its playlist gave it (User-Agent, Referer, Cookie, …). */
+  private fun headerAwareLoader(headers: Map<String, String>): DefaultAssetLoaderFactory {
+    val http =
+      DefaultHttpDataSource.Factory()
+        .setAllowCrossProtocolRedirects(true)
+        .setDefaultRequestProperties(headers)
+    headers.entries
+      .firstOrNull { it.key.equals("User-Agent", true) }
+      ?.let { http.setUserAgent(it.value) }
+    return DefaultAssetLoaderFactory(
+      context,
+      DefaultDecoderFactory.Builder(context).build(),
+      Clock.DEFAULT,
+      DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http)),
+      DataSourceBitmapLoader(context),
+    )
+  }
+
   companion object {
     const val FRAGMENT_MS = 2000L
   }
+}
+
+/** The identity transformation, but never reported as a no-op, so Transformer re-encodes. */
+@OptIn(UnstableApi::class)
+private object ForceReencode : GlEffect {
+  private val identity = ScaleAndRotateTransformation.Builder().build()
+
+  override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+    identity.toGlShaderProgram(context, useHdr)
+
+  override fun isNoOp(inputWidth: Int, inputHeight: Int) = false
 }

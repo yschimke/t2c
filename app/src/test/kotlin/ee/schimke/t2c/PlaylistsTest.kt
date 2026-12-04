@@ -247,4 +247,14 @@ class PlaylistsTest {
     // Turning every one down would leave nothing to play: it stays as it was.
     assertThat(HlsPlaylist.filterMaster(master, "https://o/m.m3u8") { false }).isEqualTo(master)
   }
+
+  @Test
+  fun `root-relative DASH BaseURLs stay under the proxy`() {
+    val prefix = "http://192.168.1.5:4000/h/abc/"
+    val mpd = """<MPD><Period><BaseURL>/media/</BaseURL><BaseURL>video/</BaseURL></Period></MPD>"""
+    assertThat(StreamProxy.rewrite(mpd, prefix, "https://cdn.example/x/m.mpd"))
+      .isEqualTo(
+        """<MPD><Period><BaseURL>${prefix}https/cdn.example/media/</BaseURL><BaseURL>video/</BaseURL></Period></MPD>""",
+      )
+  }
 }

@@ -234,6 +234,31 @@ object Ts {
       counters[pid] = (c + 1) and 0x0f
       return c
     }
+
+    /** The counter of the last packet sent on [pid], which a packet with no payload repeats. */
+    fun current(pid: Int): Int = ((counters[pid] ?: 0) + 15) and 0x0f
+  }
+
+  /** Whether [p] carries a PCR in its adaptation field. */
+  fun hasPcr(p: ByteArray): Boolean =
+    (p[3].toInt() shr 4) and 2 != 0 && (p[4].toInt() and 0xff) >= 7 && p[5].toInt() and 0x10 != 0
+
+  /**
+   * An adaptation-only packet on [p]'s PID with just its PCR: what keeps the clock when the
+   * packet's payload is replaced. Null when [p] has no PCR.
+   */
+  fun pcrOnlyPacket(p: ByteArray, cc: Continuity): ByteArray? {
+    if (!hasPcr(p)) return null
+    val pid = pid(p)
+    val out = ByteArray(PACKET) { 0xff.toByte() }
+    out[0] = SYNC.toByte()
+    out[1] = (pid shr 8).toByte()
+    out[2] = pid.toByte()
+    out[3] = (0x20 or cc.current(pid)).toByte()
+    out[4] = 183.toByte()
+    out[5] = ((p[5].toInt() and 0x80) or 0x10).toByte() // Keeps a discontinuity flag.
+    p.copyInto(out, 6, 6, 12)
+    return out
   }
 
   fun patPacket(pmtPid: Int, cc: Continuity): ByteArray {

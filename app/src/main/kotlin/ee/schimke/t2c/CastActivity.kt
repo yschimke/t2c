@@ -113,6 +113,8 @@ class CastActivity : ComponentActivity() {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
+    // Kept, so a recreated activity (a rotation) doesn't reopen the previous video.
+    setIntent(intent)
     handle(intent)
   }
 

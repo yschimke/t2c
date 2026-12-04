@@ -100,8 +100,6 @@ Not supported:
 - While a transcode runs, the receiver can only seek within what is already encoded. Most phones
   encode 720p and 1080p H.264 several times faster than real time, so playback keeps ahead.
 - Only the first audio track is kept, and subtitles are not sent.
-- An `http(s)` file that needs a transcode is downloaded through Transformer, which doesn't send a
-  channel's headers.
 
 ## Build and test
 
