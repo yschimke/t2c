@@ -1,5 +1,6 @@
 package ee.schimke.t2c.desktop
 
+import ee.schimke.t2c.BOM
 import ee.schimke.t2c.CastPlan
 import ee.schimke.t2c.Channel
 import ee.schimke.t2c.CountingInputStream
@@ -408,7 +409,7 @@ class DesktopPipeline(
       val file = relative?.let { File(dir, it).canonicalFile }
       if (file == null || !file.path.startsWith(dir.path + File.separator) || !file.isFile) {
         Reply.Status(404)
-      } else if (file.name.endsWith(".m3u8", ignoreCase = true)) {
+      } else if (isPlaylist(file)) {
         var text = file.readText()
         if (onlyFitting && receiver != null && HlsPlaylist.isMaster(text)) {
           text =
@@ -436,6 +437,16 @@ class DesktopPipeline(
     val name = URLEncoder.encode(playlist.name, "UTF-8").replace("+", "%20")
     return baseUrl(device) + prefix + name
   }
+
+  /** An M3U playlist, by its name or (for one named otherwise) its first line. */
+  private fun isPlaylist(file: File): Boolean =
+    file.extension.lowercase() in setOf("m3u8", "m3u") ||
+      (file.length() < 16 * 1024 * 1024 &&
+        file
+          .inputStream()
+          .use { String(it.readNBytes(16), Charsets.UTF_8) }
+          .trimStart(BOM)
+          .startsWith("#EXTM3U"))
 
   private suspend fun relay(device: CastDevice, source: SourceInfo, plan: CastPlan.Relay): String {
     _state.update { it.copy(stage = Stage.RELAYING, relay = "Connecting…", progress = null) }
