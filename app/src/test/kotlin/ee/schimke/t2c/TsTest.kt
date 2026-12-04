@@ -143,4 +143,29 @@ class TsTest {
         ((h[5].toInt() and 0xff) shr 5)
     assertThat(length).isEqualTo(107)
   }
+
+  @Test
+  fun `the picture size comes from the SPS, cropped`() {
+    for ((w, h) in listOf(1920 to 1080, 1280 to 720, 720 to 576, 3840 to 2160)) {
+      val nal = byteArrayOf(0, 0, 0, 1, 0x67) + SyntheticTs.sps(w, h)
+      assertThat(VideoSize.find(Mime.AVC, nal)).isEqualTo(w to h)
+    }
+    // An MPEG-2 sequence header: 720×576.
+    val mpeg2 = byteArrayOf(0, 0, 1, 0xb3.toByte(), 0x2d, 0x02, 0x40, 0x33)
+    assertThat(VideoSize.find(Mime.MPEG2_VIDEO, mpeg2)).isEqualTo(720 to 576)
+  }
+
+  @Test
+  fun `an audio frame cut across two PES is kept whole, with its time`() {
+    val framer = Ts.AudioFramer(Mime.MP2)
+    val two = SyntheticTs.mp2Frame() + SyntheticTs.mp2Frame()
+    // 1.5 frames, then the other half and one more.
+    val first = framer.feed(1_000_000, two.copyOf(1152))
+    assertThat(first.map { it.third }).containsExactly(1_000_000L)
+    val second = framer.feed(1_048_000, two.copyOfRange(1152, 1536) + SyntheticTs.mp2Frame())
+    assertThat(second).hasSize(2)
+    assertThat(second.map { it.second.size }).containsExactly(768, 768)
+    // The cut frame starts 24 ms after the first, not at the second PES's PTS.
+    assertThat(second.map { it.third }).containsExactly(1_024_000L, 1_048_000L).inOrder()
+  }
 }

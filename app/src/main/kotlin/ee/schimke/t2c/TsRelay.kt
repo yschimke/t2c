@@ -18,10 +18,13 @@ data class TsLayout(
 )
 
 /**
- * Reads the start of a transport stream for its PAT, PMT and a first PES of its audio, which is
- * where MP2 and MP3 tell themselves apart. Gives up after [maxBytes].
+ * Reads the start of a transport stream for its PAT, PMT, the video's parameter sets (its picture
+ * size) and a first PES of its audio, which is where MP2 and MP3 tell themselves apart. Gives up
+ * after [maxBytes], with what it has.
  */
 object TsProbe {
+  private val SIZED = setOf(Mime.AVC, Mime.MPEG2_VIDEO)
+
   fun probe(input: InputStream, maxBytes: Int = 4 * 1024 * 1024): TsLayout? {
     val reader = TsPacketReader(input)
     val psi = Ts.PsiReader()
@@ -29,6 +32,10 @@ object TsProbe {
     var pmtPid: Int? = null
     var program: Ts.Program? = null
     var audioMime: String? = null
+    var audioKnown = false
+    var size: Pair<Int, Int>? = null
+    val video = java.io.ByteArrayOutputStream()
+    var scanned = 0
     var read = 0
     while (read < maxBytes && reader.next(packet)) {
       read += Ts.PACKET
@@ -38,29 +45,62 @@ object TsProbe {
         pid == pmtPid && program == null ->
           psi.section(packet)?.let { program = Ts.parsePmt(pid, it) }
         program != null -> {
+          val videoStream = program.streams.firstOrNull { it.isVideo }
           val audio = pickAudio(program)
-          if (audio == null) return layout(program, null)
-          if (audio.mime != Mime.MP3) return layout(program, audio.mime)
-          if (pid == audio.pid && Ts.unitStart(packet)) {
-            val at = Ts.payloadOffset(packet)
-            if (at >= 0) {
-              val start = Ts.pesPayloadOffset(packet, at)
-              if (start in at until Ts.PACKET) {
-                audioMime = Ts.mpegAudioMime(packet, start, Ts.PACKET)
-                if (audioMime != null) return layout(program, audioMime)
+          if (!audioKnown) {
+            when {
+              audio == null || audio.mime != Mime.MP3 -> {
+                audioMime = audio?.mime
+                audioKnown = true
+              }
+              pid == audio.pid && Ts.unitStart(packet) -> {
+                val at = Ts.payloadOffset(packet)
+                if (at >= 0) {
+                  val start = Ts.pesPayloadOffset(packet, at)
+                  if (start in at until Ts.PACKET) {
+                    audioMime = Ts.mpegAudioMime(packet, start, Ts.PACKET)
+                    audioKnown = audioMime != null
+                  }
+                }
               }
             }
           }
+          val wantsSize = size == null && videoStream?.mime in SIZED
+          if (wantsSize && pid == videoStream!!.pid) {
+            // The video's bytes from its first PES on, scanned for an SPS or sequence header as
+            // they come (a keyframe can be a few seconds in).
+            if (video.size() > 0 || Ts.unitStart(packet)) {
+              val at = Ts.payloadOffset(packet)
+              if (at >= 0) video.write(packet, at, Ts.PACKET - at)
+              val bytes = video.toByteArray()
+              size = VideoSize.find(videoStream.mime, bytes, scanned - 64)
+              scanned = bytes.size
+              if (video.size() > 512 * 1024) {
+                video.reset()
+                scanned = 0
+              }
+            }
+          }
+          if (audioKnown && size == null && !wantsSize) return layout(program, audioMime, null)
+          if (audioKnown && size != null) return layout(program, audioMime, size)
         }
       }
     }
-    return program?.let { layout(it, audioMime ?: pickAudio(it)?.mime) }
+    return program?.let { layout(it, if (audioKnown) audioMime else pickAudio(it)?.mime, size) }
   }
 
-  private fun layout(program: Ts.Program, audioMime: String?): TsLayout {
+  private fun layout(program: Ts.Program, audioMime: String?, size: Pair<Int, Int>?): TsLayout {
     val video = program.streams.firstOrNull { it.isVideo }
     val audio = pickAudio(program)
-    return TsLayout(program, video, audio, video?.mime, audioMime)
+    return TsLayout(
+      program,
+      video,
+      audio,
+      video?.mime,
+      audioMime,
+      size?.first ?: 0,
+      size?.second ?: 0,
+    )
   }
 
   /** The first audio stream, preferring one the receiver takes as it is. */
