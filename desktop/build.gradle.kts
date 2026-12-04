@@ -11,6 +11,11 @@ plugins {
   alias(libs.plugins.ktfmt)
 }
 
+val desktopVersion = "0.1.0" // x-release-please-version
+// The release workflow passes the tag (-PdesktopVersion=1.2.3); release-please keeps the default in
+// step for local builds.
+val distributionVersion = providers.gradleProperty("desktopVersion").getOrElse(desktopVersion)
+
 ktfmt { googleStyle() }
 
 java {
@@ -39,10 +44,12 @@ compose.desktop {
     nativeDistributions {
       targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
       packageName = "t2c"
-      packageVersion = "1.0.0"
+      packageVersion = distributionVersion
       description = "Casts videos and IPTV streams to Chromecast and Nest receivers"
-      // java.prefs keeps the last receiver; jdk.crypto.ec for the receivers' TLS.
-      modules("java.prefs", "jdk.crypto.ec", "java.net.http")
+      vendor = "Yuri Schimke"
+      // The modules the app and its libraries load, Compose's reflection included: a smaller
+      // runtime isn't worth a missing-class crash on a user's machine.
+      includeAllModules = true
       val videos =
         listOf(
           "mp4" to "video/mp4",
@@ -57,12 +64,26 @@ compose.desktop {
       macOS {
         bundleID = "ee.schimke.t2c"
         videos.forEach { (ext, mime) -> fileAssociation(mime, ext, "Video") }
+        // jpackage rejects a zero major in CFBundleVersion: offset every major, so 0.x builds
+        // and upgrades stay in order.
+        packageVersion =
+          distributionVersion.split(".").let { parts ->
+            listOf((parts[0].toInt() + 1).toString(), parts[1], parts[2]).joinToString(".")
+          }
       }
       windows {
         menuGroup = "t2c"
+        menu = true
+        shortcut = true
+        // Fixed, so a new .msi upgrades the installed one in place.
+        upgradeUuid = "4d7e6f0b-2a8c-4b9e-9f43-5c1d8e2a7b61"
         videos.forEach { (ext, mime) -> fileAssociation(mime, ext, "Video") }
       }
-      linux { videos.forEach { (ext, mime) -> fileAssociation(mime, ext, "Video") } }
+      linux {
+        packageName = "t2c"
+        appCategory = "AudioVideo;Video;Player;"
+        videos.forEach { (ext, mime) -> fileAssociation(mime, ext, "Video") }
+      }
     }
   }
 }
