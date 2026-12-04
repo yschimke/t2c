@@ -51,6 +51,7 @@ import androidx.mediarouter.media.MediaRouter
 import com.google.android.gms.cast.framework.CastContext
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 /**
  * The screen an "Open with" lands on: the video, the cast devices on the network, what the chosen
@@ -350,7 +351,18 @@ class CastActivity : ComponentActivity() {
           ProfilePicker(state)
           AutoCastSwitch()
         } else if (routes.isEmpty()) {
-          Text("Looking for cast devices on this network…")
+          // Discovery answers within a few seconds; after that, say what usually stops it.
+          var searchedLong by remember { mutableStateOf(false) }
+          LaunchedEffect(Unit) {
+            delay(NO_DEVICES_HINT_MS)
+            searchedLong = true
+          }
+          Text(
+            if (searchedLong)
+              "No cast devices found. The phone and the cast device need to be on the same " +
+                "Wi-Fi network."
+            else "Looking for cast devices on this network…",
+          )
         } else {
           routes.forEach { route ->
             OutlinedButton(onClick = { router.selectRoute(route) }, Modifier.fillMaxWidth()) {
@@ -537,6 +549,7 @@ class CastActivity : ComponentActivity() {
     const val LAST_ROUTE_ID = "last_route_id"
     const val LAST_ROUTE_NAME = "last_route_name"
     const val AUTO_CAST_WAIT_MS = 15_000L
+    const val NO_DEVICES_HINT_MS = 10_000L
   }
 
   private fun time(ms: Long): String {
