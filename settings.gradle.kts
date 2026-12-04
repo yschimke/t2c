@@ -28,4 +28,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "t2c"
 
-include(":core", ":app")
+include(":core", ":app", ":desktop")

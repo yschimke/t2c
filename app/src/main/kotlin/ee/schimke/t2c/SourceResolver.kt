@@ -29,7 +29,8 @@ class SourceResolver(private val context: Context, multicastLock: () -> AutoClos
         context.contentResolver.openInputStream(uri)?.use {
           String(it.readNBytesCompat(16 * 1024 * 1024), Charsets.UTF_8)
         } ?: throw IOException("Could not read $name")
-      return channelsIn(text, name) ?: throw IOException("$name isn't a channel list")
+      return channelsIn(text, name, headerRequired = !looksLikePlaylist)
+        ?: throw IOException("$name isn't a channel list")
     }
     return Resolved.Source(SourceProbe.probe(context, uri, intentType).copy(title = title ?: name))
   }
