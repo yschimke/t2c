@@ -3,6 +3,8 @@
 A video player other apps can hand a video to. It sends that video to a Google Cast device on the
 same network, and transcodes it first when the receiver can't play it as it is.
 
+It is an Android app and a desktop app for macOS, Windows and Linux ([Desktop](#desktop)).
+
 - **External player.** It handles `ACTION_VIEW` for `video/*` (`content:`, `file:`, `http:`,
   `https:`) and `ACTION_SEND` of a video stream. So it shows up in "Open with" and "Share" and in
   player apps that let you choose an external player. It can also be launched on its own, with a
@@ -10,7 +12,7 @@ same network, and transcodes it first when the receiver can't play it as it is.
 - **Discovery and session.** It uses the Cast framework with Google's Default Media Receiver, so
   there is no receiver app to register. Devices are discovered through MediaRouter and listed on
   the screen. Choosing one starts the Cast session.
-- **Negotiation** (`app/src/main/kotlin/ee/schimke/t2c/Negotiation.kt`). Senders can't ask a receiver which codecs it decodes, so the
+- **Negotiation** (`core/src/main/kotlin/ee/schimke/t2c/Negotiation.kt`). Senders can't ask a receiver which codecs it decodes, so the
   receiver's capabilities come from its reported model name:
 
   | Model | Profile |
@@ -95,6 +97,36 @@ Not supported:
   AC-3, but not all. Without one, the audio is passed through, and the screen warns that it may be
   silent.
 
+## Desktop
+
+`desktop/` is the same cast for macOS, Windows and Linux, as a Compose Desktop app. It shares
+`core/` with the Android app: the negotiation, the IPTV inputs, the proxy, the live relay, progressive
+HLS and the HTTP server. The platform parts are its own:
+
+- **Cast protocol** (`CastChannel.kt`). There is no Cast SDK for desktops, so it speaks Cast v2
+  itself: TLS to port 8009, length-prefixed `CastMessage` protobufs, the heartbeat, launching the
+  Default Media Receiver, and `LOAD`, `PLAY`, `PAUSE`, `SEEK` and `STOP`.
+- **Discovery** (`Discovery.kt`). Receivers are found over mDNS (`_googlecast._tcp`) on every
+  network interface. Their TXT record gives the name, the model (which picks the profile, as on
+  Android) and whether the receiver has a screen.
+- **ffmpeg** (`Ffmpeg.kt`). `ffprobe` reads the source. `ffmpeg` does the remux or transcode,
+  writing fragmented MP4 that is served as a growing HLS playlist. It uses the first hardware
+  encoder that works on the machine (VideoToolbox, NVENC, Quick Sync, AMF or Media Foundation),
+  tried on a few frames first, and libx264 or libx265 otherwise. A live stream whose audio the
+  receiver can't decode goes through ffmpeg on its way to the relay, with the video copied and the
+  audio converted to AAC.
+- **Open with.** The app opens a path, `file:` URI or stream URL given on the command line, or
+  handed over by the system (macOS "Open With"; the installers register the video and playlist
+  types). It then casts to the receiver used last, or the only one on the network.
+
+ffmpeg must be installed (`brew install ffmpeg`, `winget install ffmpeg`, `apt install ffmpeg`).
+`T2C_FFMPEG` and `T2C_FFPROBE` point at a specific build.
+
+```sh
+./gradlew :desktop:run --args="/path/to/video.mkv"
+./gradlew :desktop:packageDistributionForCurrentOS   # .dmg, .msi or .deb
+```
+
 ## Limits
 
 - While a transcode runs, the receiver can only seek within what is already encoded. Most phones
@@ -112,6 +144,10 @@ The unit tests cover:
 - the negotiation table and the HTTP server's range handling;
 - M3U, HLS and DASH parsing;
 - the MPEG-TS reader and writer, and the relay's segmenting;
-- the proxy end to end, against a loopback origin.
-Probing, transcoding and casting need a real phone and a Cast device on the same network.
-CI (`.github/workflows/build.yml`) runs the same checks and uploads the debug APK.
+- the proxy end to end, against a loopback origin;
+- on the desktop, the Cast v2 client against a fake receiver, and ffprobe, the transcode to
+  progressive HLS and the AAC relay against the installed ffmpeg (skipped when it isn't installed).
+On Android, probing, transcoding and casting need a real phone. Casting needs a Cast device on the
+same network on either platform.
+CI (`.github/workflows/build.yml`) installs ffmpeg, runs the same checks, and uploads the debug APK
+and the desktop app's jar.
