@@ -1,0 +1,359 @@
+package ee.schimke.t2c
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.mediarouter.media.MediaRouteSelector
+import androidx.mediarouter.media.MediaRouter
+import com.google.android.gms.cast.framework.CastContext
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
+
+/**
+ * The screen an "Open with" lands on: the video, the cast devices on the network, what the chosen
+ * one gets (as it is, remuxed or transcoded) and remote controls.
+ */
+class CastActivity : ComponentActivity() {
+  private val routes = mutableStateListOf<MediaRouter.RouteInfo>()
+  private var castError by mutableStateOf<String?>(null)
+  private var selector: MediaRouteSelector? = null
+  private val router by lazy { MediaRouter.getInstance(this) }
+
+  private val routerCallback =
+    object : MediaRouter.Callback() {
+      override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) = refresh()
+
+      override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) = refresh()
+
+      override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) = refresh()
+
+      override fun onRouteSelected(
+        router: MediaRouter,
+        route: MediaRouter.RouteInfo,
+        reason: Int,
+      ) = refresh()
+    }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    CastPipeline.init(this)
+    CastContext.getSharedInstance(this, Executors.newSingleThreadExecutor())
+      .addOnSuccessListener(this) { cast ->
+        CastPipeline.attach(cast)
+        selector = cast.mergedSelector
+        startDiscovery()
+      }
+      .addOnFailureListener(this) { e ->
+        castError = "Cast is not available on this phone (Google Play services): ${e.message}"
+      }
+    handle(intent)
+    setContent { MaterialTheme { Surface { Screen() } } }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    handle(intent)
+  }
+
+  override fun onStart() {
+    super.onStart()
+    startDiscovery()
+  }
+
+  override fun onStop() {
+    router.removeCallback(routerCallback)
+    super.onStop()
+  }
+
+  private fun startDiscovery() {
+    val selector = selector ?: return
+    router.addCallback(selector, routerCallback, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
+    refresh()
+  }
+
+  private fun refresh() {
+    val selector = selector ?: return
+    routes.clear()
+    routes +=
+      router.routes.filter {
+        !it.isDefault && !it.isBluetooth && it.isEnabled && it.matchesSelector(selector)
+      }
+  }
+
+  private fun handle(intent: Intent?) {
+    val (uri, type) = sourceOf(intent) ?: return
+    CastPipeline.setSource(uri, type)
+  }
+
+  @Suppress("DEPRECATION")
+  private fun sourceOf(intent: Intent?): Pair<Uri, String?>? {
+    intent ?: return null
+    return when (intent.action) {
+      Intent.ACTION_VIEW -> intent.data?.let { it to intent.type }
+      Intent.ACTION_SEND ->
+        (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: intent.clipData?.getItemAt(0)?.uri)
+          ?.let { it to intent.type }
+      else -> null
+    }
+  }
+
+  @Composable
+  private fun Screen() {
+    val state by CastPipeline.state.collectAsState()
+    val permissions =
+      rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        startDiscovery()
+      }
+    val pick =
+      rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) CastPipeline.setSource(uri, null)
+      }
+    LaunchedEffect(Unit) {
+      val wanted = buildList {
+        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT >= 37) add("android.permission.ACCESS_LOCAL_NETWORK")
+      }
+      if (wanted.isNotEmpty()) permissions.launch(wanted.toTypedArray())
+    }
+
+    Column(
+      Modifier.fillMaxSize()
+        .safeDrawingPadding()
+        .verticalScroll(rememberScrollState())
+        .padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Text("Cast Player", style = MaterialTheme.typography.headlineMedium)
+      castError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
+      SourceCard(state) { pick.launch(arrayOf("video/*")) }
+      DeviceCard(state)
+      state.plan?.let { PlanCard(state, it) }
+      StatusCard(state)
+    }
+  }
+
+  @Composable
+  private fun SourceCard(state: UiState, onPick: () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+      Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Video", style = MaterialTheme.typography.titleMedium)
+        val source = state.source
+        when {
+          state.stage == Stage.PROBING -> Text("Reading ${state.sourceUri?.lastPathSegment}…")
+          source == null ->
+            Text("Open a video from another app with Cast Player, or pick one here.")
+          else -> {
+            Text(source.title, style = MaterialTheme.typography.bodyLarge)
+            Text(describe(source), style = MaterialTheme.typography.bodyMedium)
+          }
+        }
+        OutlinedButton(onClick = onPick) { Text("Pick a video") }
+      }
+    }
+  }
+
+  @Composable
+  private fun DeviceCard(state: UiState) {
+    Card(Modifier.fillMaxWidth()) {
+      Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Cast device", style = MaterialTheme.typography.titleMedium)
+        if (state.deviceName != null) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(state.deviceName, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            TextButton(onClick = CastPipeline::disconnect) { Text("Disconnect") }
+          }
+          state.detected?.let { Text("Detected: ${it.label}") }
+          ProfilePicker(state)
+        } else if (routes.isEmpty()) {
+          Text("Looking for cast devices on this network…")
+        } else {
+          routes.forEach { route ->
+            OutlinedButton(onClick = { router.selectRoute(route) }, Modifier.fillMaxWidth()) {
+              Text(route.name)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Composable
+  private fun ProfilePicker(state: UiState) {
+    var open by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Text("Decodes", Modifier.weight(1f))
+      TextButton(onClick = { open = true }) { Text(state.override?.label ?: "As detected") }
+      DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenuItem(
+          text = { Text("As detected") },
+          onClick = {
+            open = false
+            CastPipeline.setOverride(null)
+          },
+        )
+        ReceiverCapabilities.choices.forEach { caps ->
+          DropdownMenuItem(
+            text = { Text(caps.label) },
+            onClick = {
+              open = false
+              CastPipeline.setOverride(caps)
+            },
+          )
+        }
+      }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Text("Always transcode", Modifier.weight(1f))
+      Switch(checked = state.forceConvert, onCheckedChange = CastPipeline::setForceConvert)
+    }
+  }
+
+  @Composable
+  private fun PlanCard(state: UiState, plan: CastPlan) {
+    Card(Modifier.fillMaxWidth()) {
+      Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val title =
+          when (plan) {
+            is CastPlan.Direct -> "Plays as it is"
+            is CastPlan.Convert ->
+              if (plan.isRemux) "Remux to MP4" else "Transcode to ${target(plan, state.source)}"
+            is CastPlan.Unsupported -> "Cannot cast"
+          }
+        Text(title, style = MaterialTheme.typography.titleMedium)
+        plan.reasons.forEach { Text("• $it", style = MaterialTheme.typography.bodyMedium) }
+      }
+    }
+  }
+
+  @Composable
+  private fun StatusCard(state: UiState) {
+    if (state.deviceName == null && state.stage != Stage.FAILED) return
+    Card(Modifier.fillMaxWidth()) {
+      Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val status =
+          when (state.stage) {
+            Stage.IDLE -> if (state.source == null) "Waiting for a video" else "Ready"
+            Stage.PROBING -> "Reading the video"
+            Stage.CONVERTING ->
+              "Converting" + (state.progress?.let { " ${(it * 100).roundToInt()}%" } ?: "…")
+            Stage.LOADING -> "Sending to ${state.deviceName}"
+            Stage.BUFFERING -> "Buffering"
+            Stage.PLAYING -> "Playing on ${state.deviceName}"
+            Stage.PAUSED -> "Paused"
+            Stage.ENDED -> "Finished"
+            Stage.FAILED -> state.message ?: "Failed"
+          }
+        Text(
+          status,
+          color =
+            if (state.stage == Stage.FAILED) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurface,
+        )
+        if (state.stage == Stage.CONVERTING) {
+          val progress = state.progress
+          if (progress != null) {
+            LinearProgressIndicator(progress = { progress }, Modifier.fillMaxWidth())
+          } else {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+          }
+        }
+        val playing = state.stage in setOf(Stage.PLAYING, Stage.PAUSED, Stage.BUFFERING)
+        if (playing && state.durationMs > 0) {
+          var dragging by remember { mutableStateOf<Float?>(null) }
+          Slider(
+            value = dragging ?: state.positionMs.toFloat(),
+            onValueChange = { dragging = it },
+            onValueChangeFinished = {
+              dragging?.let { CastPipeline.seekTo(it.toLong()) }
+              dragging = null
+            },
+            valueRange = 0f..state.durationMs.toFloat(),
+          )
+          Text("${time(state.positionMs)} / ${time(state.durationMs)}")
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (playing) {
+            Button(onClick = CastPipeline::togglePlayPause) {
+              Text(if (state.stage == Stage.PAUSED) "Play" else "Pause")
+            }
+          }
+          if (state.stage != Stage.IDLE && state.stage != Stage.FAILED) {
+            OutlinedButton(onClick = CastPipeline::stop) { Text("Stop") }
+          } else if (state.deviceName != null && state.source != null) {
+            Button(onClick = CastPipeline::start) { Text("Cast") }
+          }
+        }
+      }
+    }
+  }
+
+  private fun describe(source: SourceInfo): String = buildString {
+    append(Negotiator.containerName(source.containerMime))
+    source.videoMime?.let {
+      append(" · ${Negotiator.codecName(it)} ")
+      val upright = source.rotationDegrees % 180 == 0
+      val w = if (upright) source.width else source.height
+      val h = if (upright) source.height else source.width
+      append("${w}×$h")
+      source.frameRate?.let { fps -> append(" ${fps.roundToInt()} fps") }
+      if (source.hdr) append(" HDR")
+    }
+    source.audioMime?.let { append(" · ${Negotiator.codecName(it)}") }
+    source.durationMs?.let { append(" · ${time(it)}") }
+  }
+
+  private fun target(plan: CastPlan.Convert, source: SourceInfo?): String {
+    val video = plan.videoMime ?: source?.videoMime
+    val parts = mutableListOf(Negotiator.codecName(video))
+    plan.shortSide?.let { parts += "${it}p" }
+    plan.frameRate?.let { parts += "$it fps" }
+    if (plan.toneMapHdr) parts += "SDR"
+    parts += Negotiator.codecName(plan.audioMime ?: source?.audioMime)
+    return parts.joinToString(" · ")
+  }
+
+  private fun time(ms: Long): String {
+    val s = ms / 1000
+    return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60)
+    else "%d:%02d".format(s / 60, s % 60)
+  }
+}

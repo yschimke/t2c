@@ -1,0 +1,303 @@
+package ee.schimke.t2c
+
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** The MIME types MediaExtractor and MediaMetadataRetriever report, and the receiver plays. */
+object Mime {
+  const val MP4 = "video/mp4"
+  const val WEBM = "video/webm"
+  const val MATROSKA = "video/x-matroska"
+
+  const val AVC = "video/avc"
+  const val HEVC = "video/hevc"
+  const val VP8 = "video/x-vnd.on2.vp8"
+  const val VP9 = "video/x-vnd.on2.vp9"
+  const val AV1 = "video/av01"
+
+  const val AAC = "audio/mp4a-latm"
+  const val MP3 = "audio/mpeg"
+  const val OPUS = "audio/opus"
+  const val VORBIS = "audio/vorbis"
+  const val FLAC = "audio/flac"
+
+  /** What may go in each container the receiver takes, as Chrome's media stack accepts it. */
+  val containerCodecs: Map<String, Set<String>> =
+    mapOf(
+      MP4 to setOf(AVC, HEVC, VP9, AV1, AAC, MP3, OPUS, FLAC),
+      WEBM to setOf(VP8, VP9, AV1, OPUS, VORBIS),
+    )
+
+  /** Video kept as it is through a remux: what Media3's MP4 muxer writes. */
+  val mp4MuxableVideo = setOf(AVC, HEVC, AV1)
+
+  /** Audio kept as it is through a remux. Everything else is re-encoded to AAC. */
+  val mp4MuxableAudio = setOf(AAC)
+}
+
+/** What one cast receiver decodes, as far as the sender can tell from the model it reports. */
+data class ReceiverCapabilities(
+  val label: String,
+  val containers: Set<String>,
+  val videoCodecs: Set<String>,
+  val audioCodecs: Set<String>,
+  /** The largest frame, as landscape: a portrait video fits if its sides fit either way round. */
+  val maxWidth: Int,
+  val maxHeight: Int,
+  val maxFrameRate: Int,
+  val hdr: Boolean,
+  val videoOut: Boolean = true,
+) {
+  companion object {
+    private val commonAudio = setOf(Mime.AAC, Mime.MP3, Mime.OPUS, Mime.VORBIS, Mime.FLAC)
+    private val containers = setOf(Mime.MP4, Mime.WEBM)
+
+    /** Every Chromecast decodes 1080p H.264 (the first two generations at 30 fps). */
+    val HD_H264 =
+      ReceiverCapabilities(
+        label = "1080p H.264",
+        containers = containers,
+        videoCodecs = setOf(Mime.AVC, Mime.VP8),
+        audioCodecs = commonAudio,
+        maxWidth = 1920,
+        maxHeight = 1080,
+        maxFrameRate = 30,
+        hdr = false,
+      )
+
+    val HD_GOOGLE_TV =
+      HD_H264.copy(
+        label = "1080p HEVC/VP9/AV1",
+        videoCodecs = setOf(Mime.AVC, Mime.HEVC, Mime.VP8, Mime.VP9, Mime.AV1),
+        maxFrameRate = 60,
+        hdr = true,
+      )
+
+    val UHD =
+      HD_GOOGLE_TV.copy(
+        label = "4K HEVC/VP9",
+        videoCodecs = setOf(Mime.AVC, Mime.HEVC, Mime.VP8, Mime.VP9),
+        maxWidth = 3840,
+        maxHeight = 2160,
+      )
+
+    val UHD_AV1 = UHD.copy(label = "4K HEVC/VP9/AV1", videoCodecs = UHD.videoCodecs + Mime.AV1)
+
+    /** A smart display: its screen is small, so there is no point sending it more than 720p. */
+    val SMART_DISPLAY =
+      HD_H264.copy(
+        label = "720p H.264/VP9",
+        videoCodecs = setOf(Mime.AVC, Mime.VP8, Mime.VP9),
+        maxWidth = 1280,
+        maxHeight = 720,
+      )
+
+    /** The profiles the user can pick when the model guess is wrong. */
+    val choices = listOf(HD_H264, HD_GOOGLE_TV, UHD, UHD_AV1, SMART_DISPLAY)
+
+    /**
+     * The capabilities a receiver has, from the model name it reports in its CastDevice. The Cast
+     * SDK does not expose a receiver's codecs to the sender, so this is a table of the models, and
+     * anything unknown (TVs with Chromecast built-in, first-generation sticks, the 4K Chromecast
+     * with Google TV, which reports itself as plain "Chromecast") gets the profile every receiver
+     * plays: 1080p30 H.264.
+     */
+    fun forModel(modelName: String?, videoOut: Boolean): ReceiverCapabilities {
+      val model = modelName.orEmpty().lowercase()
+      val caps =
+        when {
+          "google tv streamer" in model -> UHD_AV1.copy(label = "Google TV Streamer")
+          "chromecast ultra" in model -> UHD.copy(label = "Chromecast Ultra")
+          "chromecast hd" in model -> HD_GOOGLE_TV.copy(label = "Chromecast with Google TV (HD)")
+          "shield" in model -> UHD.copy(label = "NVIDIA SHIELD")
+          "nest hub" in model || "home hub" in model -> SMART_DISPLAY.copy(label = "Nest Hub")
+          else ->
+            HD_H264.copy(
+              label =
+                (modelName?.takeIf { it.isNotBlank() } ?: "Unknown receiver") + " (1080p H.264)",
+            )
+        }
+      return caps.copy(videoOut = videoOut)
+    }
+  }
+}
+
+/** What the probe found in the source. Null fields mean the probe could not tell. */
+data class SourceInfo(
+  val title: String,
+  val containerMime: String?,
+  val videoMime: String?,
+  val audioMime: String?,
+  /** The coded frame size, before rotation. */
+  val width: Int,
+  val height: Int,
+  val rotationDegrees: Int = 0,
+  val frameRate: Float? = null,
+  val hdr: Boolean = false,
+  val durationMs: Long? = null,
+  /** The receiver can be handed this source's URL itself (it is http or https). */
+  val remote: Boolean = false,
+  /** The bytes can be served with Range support (a known length and random access). */
+  val seekable: Boolean = true,
+)
+
+/** How the source gets to the receiver. */
+sealed interface CastPlan {
+  /** Why the plan is what it is, one line each, for the screen. */
+  val reasons: List<String>
+
+  /** The receiver plays the source as it is: its own URL, or its bytes served from the phone. */
+  data class Direct(override val reasons: List<String>) : CastPlan
+
+  /**
+   * Write an MP4 the receiver plays. A null [videoMime] or [audioMime] keeps that track's samples
+   * as they are; with both null and no other change, it is a remux and takes seconds.
+   */
+  data class Convert(
+    val videoMime: String?,
+    val audioMime: String?,
+    /** The short side to scale to, or null to keep the size. */
+    val shortSide: Int?,
+    val frameRate: Int?,
+    val toneMapHdr: Boolean,
+    override val reasons: List<String>,
+  ) : CastPlan {
+    val isRemux
+      get() = videoMime == null && audioMime == null && shortSide == null && frameRate == null
+  }
+
+  /** The receiver cannot show this at all. */
+  data class Unsupported(override val reasons: List<String>) : CastPlan
+}
+
+object Negotiator {
+  fun plan(
+    source: SourceInfo,
+    receiver: ReceiverCapabilities,
+    forceConvert: Boolean = false,
+  ): CastPlan {
+    if (source.videoMime != null && !receiver.videoOut) {
+      return CastPlan.Unsupported(listOf("${receiver.label} is a speaker: it has no video output"))
+    }
+    if (source.videoMime == null && source.audioMime == null) {
+      return CastPlan.Unsupported(listOf("No audio or video track could be read from the source"))
+    }
+
+    val reasons = mutableListOf<String>()
+    val (long, short) = displaySides(source)
+    val maxLong = max(receiver.maxWidth, receiver.maxHeight)
+    val maxShort = min(receiver.maxWidth, receiver.maxHeight)
+
+    val video = source.videoMime
+    val videoCodecOk = video == null || video in receiver.videoCodecs
+    if (!videoCodecOk) reasons += "${receiver.label} does not decode ${codecName(video)}"
+    val sizeOk = video == null || (long <= maxLong && short <= maxShort)
+    if (!sizeOk) reasons += "${long}×$short is larger than ${maxLong}×$maxShort"
+    val fpsOk = source.frameRate == null || source.frameRate <= receiver.maxFrameRate + 0.5f
+    if (!fpsOk) reasons += "${source.frameRate.roundToInt()} fps is over ${receiver.maxFrameRate}"
+    val hdrOk = !source.hdr || receiver.hdr
+    if (!hdrOk) reasons += "${receiver.label} does not show HDR: tone map to SDR"
+
+    val audio = source.audioMime
+    val audioOk = audio == null || audio in receiver.audioCodecs
+    if (!audioOk) reasons += "${receiver.label} does not decode ${codecName(audio)}"
+
+    val container = source.containerMime
+    val containerCodecs = Mime.containerCodecs[container]
+    val containerOk =
+      container in receiver.containers &&
+        containerCodecs != null &&
+        listOfNotNull(video, audio).all { it in containerCodecs }
+    if (!containerOk) reasons += "${containerName(container)} is not a container the receiver plays"
+
+    val trackOk = videoCodecOk && sizeOk && fpsOk && hdrOk && audioOk
+    if (trackOk && containerOk && !forceConvert) {
+      if (!source.remote && !source.seekable) {
+        reasons += "The source cannot be read at random, so it is copied first"
+      } else {
+        return CastPlan.Direct(
+          listOf(
+            if (source.remote) "${receiver.label} plays it as it is, from its own URL"
+            else "${receiver.label} plays it as it is, served from this phone",
+          ),
+        )
+      }
+    }
+    if (forceConvert) reasons += "Transcode was asked for"
+
+    val reencodeVideo =
+      video != null &&
+        (forceConvert ||
+          !videoCodecOk ||
+          !sizeOk ||
+          !fpsOk ||
+          !hdrOk ||
+          video !in Mime.mp4MuxableVideo)
+    val targetVideo =
+      when {
+        !reencodeVideo -> null
+        // HEVC halves the bitrate for the same picture, and every receiver that takes 4K takes it.
+        (!sizeOk || long > 1920) && Mime.HEVC in receiver.videoCodecs -> Mime.HEVC
+        else -> Mime.AVC
+      }
+    val targetShort =
+      if (!sizeOk) {
+        val scale = min(maxLong.toDouble() / long, maxShort.toDouble() / short)
+        (short * scale).toInt() and 1.inv()
+      } else null
+    val reencodeAudio =
+      audio != null && (forceConvert || !audioOk || audio !in Mime.mp4MuxableAudio)
+    if (reencodeVideo && videoCodecOk && sizeOk && fpsOk && hdrOk && !forceConvert) {
+      reasons += "${codecName(video)} cannot be remuxed into MP4 as it is"
+    }
+
+    return CastPlan.Convert(
+      videoMime = targetVideo,
+      audioMime = if (reencodeAudio) Mime.AAC else null,
+      shortSide = targetShort,
+      frameRate = if (fpsOk) null else receiver.maxFrameRate,
+      toneMapHdr = source.hdr && reencodeVideo && !receiver.hdr,
+      reasons = reasons,
+    )
+  }
+
+  /** The long and short sides of the picture as it is shown. */
+  fun displaySides(source: SourceInfo): Pair<Int, Int> =
+    max(source.width, source.height) to min(source.width, source.height)
+
+  fun codecName(mime: String?): String =
+    when (mime) {
+      Mime.AVC -> "H.264"
+      Mime.HEVC -> "HEVC"
+      Mime.VP8 -> "VP8"
+      Mime.VP9 -> "VP9"
+      Mime.AV1 -> "AV1"
+      Mime.AAC -> "AAC"
+      Mime.MP3 -> "MP3"
+      Mime.OPUS -> "Opus"
+      Mime.VORBIS -> "Vorbis"
+      Mime.FLAC -> "FLAC"
+      "audio/ac3" -> "Dolby Digital"
+      "audio/eac3" -> "Dolby Digital Plus"
+      "audio/vnd.dts" -> "DTS"
+      "video/mp4v-es" -> "MPEG-4 Part 2"
+      "video/mpeg2" -> "MPEG-2"
+      null -> "none"
+      else -> mime.substringAfter('/')
+    }
+
+  fun containerName(mime: String?): String =
+    when (mime) {
+      Mime.MP4 -> "MP4"
+      Mime.WEBM -> "WebM"
+      Mime.MATROSKA -> "Matroska (MKV)"
+      "video/avi",
+      "video/x-msvideo" -> "AVI"
+      "video/mp2ts" -> "MPEG-TS"
+      "video/quicktime" -> "QuickTime"
+      "video/3gpp" -> "3GP"
+      null -> "An unknown container"
+      else -> mime.substringAfter('/')
+    }
+}
