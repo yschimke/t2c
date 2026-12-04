@@ -284,7 +284,6 @@ abstract class StreamResolver(
       runCatching { java.net.URI(url).path }
         .getOrNull()
         ?.substringAfterLast('/')
-        ?.takeIf { it.isNotBlank() }
-        ?.let { java.net.URLDecoder.decode(it, Charsets.UTF_8) } ?: Origin.hostOf(url)
+        ?.takeIf { it.isNotBlank() } ?: Origin.hostOf(url)
   }
 }
