@@ -3,7 +3,7 @@ package ee.schimke.t2c
 import java.net.URI
 
 /** The byte-order mark some playlist files start with. */
-internal val BOM = 0xfeff.toChar()
+val BOM = 0xfeff.toChar()
 
 private fun resolve(base: String, ref: String): String =
   try {

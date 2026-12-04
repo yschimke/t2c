@@ -257,4 +257,15 @@ class PlaylistsTest {
         """<MPD><Period><BaseURL>${prefix}https/cdn.example/media/</BaseURL><BaseURL>video/</BaseURL></Period></MPD>""",
       )
   }
+
+  @Test
+  fun `rooted DASH segment templates stay under the proxy`() {
+    val prefix = "http://192.168.1.5:4000/h/abc/"
+    val mpd =
+      """<MPD><BaseURL>https://cdn.example/x/</BaseURL><SegmentTemplate media="/m/${'$'}Number${'$'}.m4s" initialization="init.mp4"/></MPD>"""
+    assertThat(StreamProxy.rewrite(mpd, prefix, "https://cdn.example/x/m.mpd"))
+      .isEqualTo(
+        """<MPD><BaseURL>${prefix}https/cdn.example/x/</BaseURL><SegmentTemplate media="${prefix}https/cdn.example/m/${'$'}Number${'$'}.m4s" initialization="init.mp4"/></MPD>""",
+      )
+  }
 }

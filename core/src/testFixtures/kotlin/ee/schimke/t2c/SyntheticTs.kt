@@ -34,7 +34,7 @@ object SyntheticTs {
     val out = ByteArrayOutputStream()
     out.write(byteArrayOf(0, 0, 0, 1, 0x09, 0xf0.toByte()))
     if (keyframe) {
-      out.write(byteArrayOf(0, 0, 0, 1, 0x67, 0x64, 0, 0x28))
+      out.write(byteArrayOf(0, 0, 0, 1, 0x67) + sps(1920, 1080))
       out.write(byteArrayOf(0, 0, 0, 1, 0x65))
     } else {
       out.write(byteArrayOf(0, 0, 0, 1, 0x41))
@@ -83,6 +83,65 @@ object SyntheticTs {
         audioPts += audioTicks
       }
       if (frame % 25 == 0) out.write(Ts.pesPackets(TELETEXT_PID, 0xbd, pts, ByteArray(100), cc))
+    }
+    return out.toByteArray()
+  }
+
+  /**
+   * An H.264 High profile SPS payload (after the NAL header) for [width]×[height], cropped from
+   * whole macroblocks as encoders write it, with emulation prevention applied.
+   */
+  fun sps(width: Int, height: Int): ByteArray {
+    val bits = StringBuilder()
+    fun u(n: Int, v: Int) = repeat(n) { bits.append((v shr (n - 1 - it)) and 1) }
+    fun ue(v: Int) {
+      val x = v + 1
+      val len = 32 - Integer.numberOfLeadingZeros(x)
+      repeat(len - 1) { bits.append(0) }
+      u(len, x)
+    }
+    val mbW = (width + 15) / 16
+    val mbH = (height + 15) / 16
+    u(8, 100) // High
+    u(8, 0)
+    u(8, 40)
+    ue(0) // sps id
+    ue(1) // 4:2:0
+    ue(0)
+    ue(0)
+    u(1, 0)
+    u(1, 0) // no scaling matrices
+    ue(0) // log2_max_frame_num_minus4
+    ue(0) // poc type 0
+    ue(2)
+    ue(4) // ref frames
+    u(1, 0)
+    ue(mbW - 1)
+    ue(mbH - 1)
+    u(1, 1) // frame_mbs_only
+    u(1, 1)
+    val cropRight = (mbW * 16 - width) / 2
+    val cropBottom = (mbH * 16 - height) / 2
+    if (cropRight > 0 || cropBottom > 0) {
+      u(1, 1)
+      ue(0)
+      ue(cropRight)
+      ue(0)
+      ue(cropBottom)
+    } else u(1, 0)
+    u(1, 0) // no VUI
+    bits.append(1) // rbsp stop bit
+    while (bits.length % 8 != 0) bits.append(0)
+    val raw = bits.chunked(8).map { it.toInt(2).toByte() }
+    val out = ByteArrayOutputStream()
+    var zeros = 0
+    for (b in raw) {
+      if (zeros >= 2 && (b.toInt() and 0xff) <= 3) {
+        out.write(3)
+        zeros = 0
+      }
+      out.write(b.toInt())
+      zeros = if (b.toInt() == 0) zeros + 1 else 0
     }
     return out.toByteArray()
   }

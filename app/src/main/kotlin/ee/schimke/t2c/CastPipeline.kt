@@ -366,9 +366,7 @@ object CastPipeline {
     val layout =
       withContext(Dispatchers.IO) { TsProbe.probe(input).also { input.reset() } }
         ?: throw IOException("No MPEG-TS program in the stream")
-    val converter =
-      if (plan.convertAudio && layout.audioMime != null) LiveAudioConverter(layout.audioMime)
-      else null
+    val converter = layout.audioMime?.takeIf { plan.convertAudio }?.let(::LiveAudioConverter)
     val hls = LiveHls(File(context.cacheDir, "live"), keepAll = !source.live)
     val segmenter = TsSegmenter(layout, hls, converter)
     relayJob =

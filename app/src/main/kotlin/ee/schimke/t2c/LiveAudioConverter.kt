@@ -34,20 +34,19 @@ class LiveAudioConverter(private val mime: String) : AudioConverter {
   private var outChannels = 2
   private var inChannels = 2
   private val info = MediaCodec.BufferInfo()
+  private val framer = Ts.AudioFramer(mime)
 
   override fun convert(pts: Long?, payload: ByteArray): List<Pair<Long, ByteArray>> {
-    val frames = Ts.audioFrames(mime, payload)
+    val frames = framer.feed(pts?.let { it * 1000 / 90 }, payload)
     if (frames.isEmpty()) return drain()
-    val decoder = decoder ?: start(frames.first())
-    var us = (pts ?: 0L) * 1000 / 90
-    for (frame in frames) {
+    val decoder = decoder ?: start(frames.first().first)
+    for ((_, bytes, us) in frames) {
       val index = decoder.dequeueInputBuffer(10_000)
       if (index < 0) break // The decoder is behind: drop this frame rather than stall the video.
       val buffer = decoder.getInputBuffer(index)!!
       buffer.clear()
-      buffer.put(payload, frame.offset, minOf(frame.length, buffer.remaining()))
+      buffer.put(bytes, 0, minOf(bytes.size, buffer.remaining()))
       decoder.queueInputBuffer(index, 0, buffer.position(), us, 0)
-      us += frame.samples * 1_000_000L / frame.sampleRate
       pump()
     }
     pump()

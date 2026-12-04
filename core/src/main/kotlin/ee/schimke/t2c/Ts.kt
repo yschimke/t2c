@@ -528,6 +528,35 @@ object Ts {
     return frames
   }
 
+  /**
+   * Splits PES payloads into whole audio frames, keeping a frame cut across two PES for the next
+   * one, with the time it starts at (microseconds).
+   */
+  class AudioFramer(private val mime: String) {
+    private var pending = ByteArray(0)
+    private var pendingUs: Long? = null
+
+    /** The frames complete so far, each with its bytes and start time. */
+    fun feed(ptsUs: Long?, payload: ByteArray): List<Triple<AudioFrame, ByteArray, Long>> {
+      val carried = pending.isNotEmpty()
+      val bytes = if (carried) pending + payload else payload
+      var us = (if (carried) pendingUs else null) ?: ptsUs ?: pendingUs ?: 0L
+      val frames = audioFrames(mime, bytes)
+      val out = ArrayList<Triple<AudioFrame, ByteArray, Long>>(frames.size)
+      var consumed = 0
+      for (f in frames) {
+        out += Triple(f, bytes.copyOfRange(f.offset, f.offset + f.length), us)
+        us += f.samples * 1_000_000L / f.sampleRate
+        consumed = f.offset + f.length
+      }
+      // What follows the last whole frame is the start of the next one; past 16 KiB it is noise.
+      pending =
+        bytes.copyOfRange(consumed, bytes.size).takeIf { it.size <= 16 * 1024 } ?: ByteArray(0)
+      pendingUs = us
+      return out
+    }
+  }
+
   private val MPEG1_L1 =
     intArrayOf(0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448)
   private val MPEG1_L2 =

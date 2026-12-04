@@ -1,0 +1,28 @@
+name: No Agent Attribution
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of a pull request a workflow opened, scanned on its head branch
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scan:
+    name: Reject agent attribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: yschimke/renovate-config/.github/actions/no-agent-attribution@main # zizmor: ignore[unpinned-uses]
+        with:
+          pr: ${{ inputs.pr }}

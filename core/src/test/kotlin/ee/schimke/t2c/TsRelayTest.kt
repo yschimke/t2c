@@ -26,6 +26,7 @@ class TsRelayTest {
     assertThat(layout.audioMime).isEqualTo(Mime.MP2)
     assertThat(layout.video!!.pid).isEqualTo(SyntheticTs.VIDEO_PID)
     assertThat(layout.program.pcrPid).isEqualTo(SyntheticTs.VIDEO_PID)
+    assertThat(layout.width to layout.height).isEqualTo(1920 to 1080)
   }
 
   @Test

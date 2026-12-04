@@ -192,6 +192,8 @@ class StreamProxy(
     private val BASE_URL = Regex("""<BaseURL>""", RegexOption.IGNORE_CASE)
     private val ROOTED_BASE_URL =
       Regex("""(<BaseURL\b[^>]*>\s*)(/[^<]*?)(\s*</BaseURL>)""", RegexOption.IGNORE_CASE)
+    private val ROOTED_SEGMENT =
+      Regex("""(\b(?:media|initialization|sourceURL|index)\s*=\s*")(/[^"]*)"""")
     private val MPD_OPEN = Regex("""<MPD\b[^>]*>""")
 
     /**
@@ -226,7 +228,15 @@ class StreamProxy(
             manifest.replaceRange(it.range.last + 1, it.range.last + 1, "<BaseURL>$base</BaseURL>")
           } ?: manifest
         }
-      return ABSOLUTE.replace(absolute) { m ->
+      // Rooted segment references (SegmentTemplate media and initialization, SegmentURL) would
+      // escape the proxy's path too.
+      val rooted =
+        if (manifest.trimStart(BOM).startsWith("#EXTM3U")) absolute
+        else
+          ROOTED_SEGMENT.replace(absolute) {
+            it.groupValues[1] + resolveUrl(manifestUrl, it.groupValues[2]) + "\""
+          }
+      return ABSOLUTE.replace(rooted) { m ->
         if (m.groupValues[1].isNotEmpty()) m.value else "$prefix${m.groupValues[2]}/"
       }
     }
