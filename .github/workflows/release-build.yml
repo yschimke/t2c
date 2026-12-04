@@ -1,0 +1,75 @@
+name: Release
+
+# Builds the desktop installers for a release tag and attaches them to its GitHub release, then
+# publishes the Arch package. release-please.yml calls it when a release PR merges; dispatch it by
+# hand to rebuild a tag (attaching only when asked).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build (e.g. v0.2.0)'
+        required: true
+        type: string
+      publish_release:
+        description: 'Attach the installers to the GitHub release'
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      publish_release:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  desktop:
+    name: Build desktop installers
+    uses: ./.github/workflows/desktop-package.yml
+    with:
+      tag: ${{ inputs.tag }}
+
+  publish-desktop:
+    name: Attach desktop installers
+    needs: desktop
+    if: inputs.publish_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG_NAME: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: _desktop-release
+      - name: Attach to the release created by release-please
+        run: gh release upload "$TAG_NAME" _desktop-release/* --clobber
+
+  # Arch users get the release from the `t2c` pacman repository on the `pacman-repo` release, and
+  # through the AUR's t2c-desktop-bin once AUR_PUBLISH is 'true' (arch-packages.yml says how to set
+  # it up). Both repackage the release's .deb, so they wait until it is attached.
+  arch:
+    name: Arch packages
+    needs: publish-desktop
+    uses: ./.github/workflows/arch-packages.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ inputs.tag }}
+      push_repo: true
+      push_aur: ${{ vars.AUR_PUBLISH == 'true' }}
+    secrets:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

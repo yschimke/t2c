@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=t2c
+GenericName=Cast player
+Comment=Cast videos and IPTV streams to Chromecast and Nest receivers
+Exec=t2c %U
+Icon=t2c
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mp2t;audio/x-mpegurl;application/vnd.apple.mpegurl;
+Keywords=chromecast;cast;nest;iptv;m3u;transcode;
+StartupWMClass=ee-schimke-t2c-desktop-MainKt

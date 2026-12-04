@@ -119,13 +119,29 @@ HLS and the HTTP server. The platform parts are its own:
   handed over by the system (macOS "Open With"; the installers register the video and playlist
   types). It then casts to the receiver used last, or the only one on the network.
 
-ffmpeg must be installed (`brew install ffmpeg`, `winget install ffmpeg`, `apt install ffmpeg`).
-`T2C_FFMPEG` and `T2C_FFPROBE` point at a specific build.
+**Install.** Each [release](https://github.com/yschimke/t2c/releases/latest) has installers that
+bring their own Java runtime: `t2c-<version>-macos-arm64.dmg`, `t2c-<version>-windows-x64.msi` and
+`t2c-<version>-linux-x64.deb`. On Arch Linux, `t2c-desktop-bin` comes from a pacman repository
+([docs/desktop-linux.md](docs/desktop-linux.md)). ffmpeg must be installed as well
+(`brew install ffmpeg`, `winget install ffmpeg`, `apt install ffmpeg`); the Arch package depends on
+it. `T2C_FFMPEG` and `T2C_FFPROBE` point at a specific build.
+
+The installers aren't signed. On macOS, the first launch needs right-click → Open; on Windows,
+SmartScreen asks once.
 
 ```sh
 ./gradlew :desktop:run --args="/path/to/video.mkv"
 ./gradlew :desktop:packageDistributionForCurrentOS   # .dmg, .msi or .deb
 ```
+
+## Releases
+
+[release-please](https://github.com/googleapis/release-please) keeps a release PR from the
+Conventional Commit titles of merged PRs, and bumps the version in `desktop/build.gradle.kts` and
+the app's `versionName`. Merging it tags the release, and
+[`release-build.yml`](.github/workflows/release-build.yml) builds the three installers on their own
+runners (`desktop-package.yml`), attaches them to the release, and publishes the Arch package.
+Every PR builds the installers too, so a packaging break shows up before a release.
 
 ## Limits
 
@@ -149,5 +165,5 @@ The unit tests cover:
   progressive HLS and the AAC relay against the installed ffmpeg (skipped when it isn't installed).
 On Android, probing, transcoding and casting need a real phone. Casting needs a Cast device on the
 same network on either platform.
-CI (`.github/workflows/build.yml`) installs ffmpeg, runs the same checks, and uploads the debug APK
-and the desktop app's jar.
+CI (`.github/workflows/build.yml`) installs ffmpeg, runs the same checks, uploads the debug APK, and
+builds the desktop installers.

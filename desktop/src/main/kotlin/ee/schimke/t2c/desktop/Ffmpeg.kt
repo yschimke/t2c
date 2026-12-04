@@ -41,12 +41,24 @@ object Ffmpeg {
   /** Runs [command] to completion: its exit code and its standard output. */
   fun run(command: List<String>, timeoutSeconds: Long = 60): Pair<Int, String> {
     val process = ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start()
-    val out = process.inputStream.bufferedReader().readText()
-    if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-      process.destroyForcibly()
-      throw IOException("${command.first()} did not finish")
+    // Read the output on the side: a process stalled on the network never closes it, and the
+    // timeout has to apply all the same.
+    val out = StringBuilder()
+    val reader =
+      Thread({ runCatching { out.append(process.inputStream.bufferedReader().readText()) } }, "out")
+    reader.isDaemon = true
+    reader.start()
+    try {
+      if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+        throw IOException("${command.first()} did not finish in $timeoutSeconds s")
+      }
+      reader.join(5_000)
+      return process.exitValue() to out.toString()
+    } catch (e: InterruptedException) {
+      throw IOException("${command.first()} was interrupted", e)
+    } finally {
+      if (process.isAlive) process.destroyForcibly()
     }
-    return process.exitValue() to out
   }
 
   // ---- Probing ----
@@ -329,61 +341,56 @@ object Ffmpeg {
    * A transport stream with its first audio converted to stereo AAC and its video as it is: [input]
    * goes through ffmpeg on the way to the relay, timestamps kept so the video stays in sync.
    */
-  fun aacRelay(input: InputStream): InputStream {
-    val process =
-      ProcessBuilder(
-          ffmpeg,
-          "-hide_banner",
-          "-nostdin",
-          "-v",
-          "error",
-          "-fflags",
-          "+genpts",
-          "-f",
-          "mpegts",
-          "-i",
-          "pipe:0",
-          "-map",
-          "0:v:0?",
-          "-map",
-          "0:a:0",
-          "-c:v",
-          "copy",
-          "-c:a",
-          "aac",
-          "-ac",
-          "2",
-          "-b:a",
-          "160k",
-          "-copyts",
-          "-muxdelay",
-          "0",
-          "-muxpreload",
-          "0",
-          "-f",
-          "mpegts",
-          "pipe:1",
+  fun aacRelay(input: InputStream): InputStream =
+    tsProcess(
+      listOf("-fflags", "+genpts", "-f", "mpegts", "-i", "pipe:0"),
+      convertAudio = true,
+      input,
+    )
+
+  /**
+   * A local file (such as an HLS presentation on disk) as one transport stream for the relay, the
+   * video copied and the audio converted to AAC when [convertAudio].
+   */
+  fun tsFrom(path: String, convertAudio: Boolean): InputStream =
+    tsProcess(listOf("-i", path), convertAudio, input = null)
+
+  private fun tsProcess(
+    inputArgs: List<String>,
+    convertAudio: Boolean,
+    input: InputStream?,
+  ): InputStream {
+    val command = buildList {
+      addAll(listOf(ffmpeg, "-hide_banner", "-nostdin", "-v", "error"))
+      addAll(inputArgs)
+      addAll(listOf("-map", "0:v:0?", "-map", "0:a:0?", "-c:v", "copy"))
+      if (convertAudio) addAll(listOf("-c:a", "aac", "-ac", "2", "-b:a", "160k"))
+      else addAll(listOf("-c:a", "copy"))
+      addAll(listOf("-copyts", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"))
+    }
+    val process = ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    if (input != null) {
+      val pump =
+        Thread(
+          {
+            try {
+              process.outputStream.use { out -> input.copyTo(out, 188 * 64) }
+            } catch (_: IOException) {
+              // ffmpeg stopped, or the source closed: the output side sees the end.
+            } finally {
+              runCatching { input.close() }
+            }
+          },
+          "ts-relay",
         )
-        .redirectError(ProcessBuilder.Redirect.DISCARD)
-        .start()
-    val pump =
-      Thread(
-        {
-          try {
-            process.outputStream.use { out -> input.copyTo(out, 188 * 64) }
-          } catch (_: IOException) {
-            // ffmpeg stopped, or the source closed: the output side sees the end.
-          } finally {
-            runCatching { input.close() }
-          }
-        },
-        "aac-relay",
-      )
-    pump.isDaemon = true
-    pump.start()
+      pump.isDaemon = true
+      pump.start()
+    } else {
+      process.outputStream.close()
+    }
     return object : java.io.FilterInputStream(process.inputStream) {
       override fun close() {
-        runCatching { input.close() }
+        runCatching { input?.close() }
         process.destroy()
         super.close()
       }

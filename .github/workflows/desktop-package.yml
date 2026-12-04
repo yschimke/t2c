@@ -1,0 +1,75 @@
+name: Desktop installers
+
+# Builds the desktop app's installers, each with its own Java runtime: a .deb, an .msi and a .dmg.
+# build.yml runs it on every PR (tag empty: named t2c-ci-*); release-build.yml runs it for a release
+# tag and attaches the installers to that release.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag; empty for a CI build
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            format: deb
+          - os: windows-latest
+            platform: windows-x64
+            format: msi
+          - os: macos-15
+            platform: macos-arm64
+            format: dmg
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Linux packaging tools and ffmpeg
+        if: runner.os == 'Linux'
+        # ffmpeg for the desktop tests; they skip themselves where it isn't installed.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fakeroot ffmpeg
+      - name: Build installer with bundled Java runtime
+        run: |
+          args=()
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args+=("-PdesktopVersion=${RELEASE_TAG#v}")
+          fi
+          ./gradlew :desktop:test :desktop:packageDistributionForCurrentOS "${args[@]}" --stacktrace
+      - name: Show packaging diagnostics
+        if: failure()
+        run: |
+          find desktop/build/compose -type f \( -name '*.txt' -o -name '*.log' \) -print -exec cat {} \;
+      - name: Stage installer
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          FORMAT: ${{ matrix.format }}
+        run: python3 scripts/stage-desktop-release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: _desktop-release/
+          if-no-files-found: error

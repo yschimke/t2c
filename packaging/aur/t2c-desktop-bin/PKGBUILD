@@ -1,0 +1,43 @@
+# Maintainer: Yuri Schimke <yuri at schimke dot ee>
+#
+# Source of truth: packaging/aur/t2c-desktop-bin in https://github.com/yschimke/t2c.
+# The release workflow (.github/workflows/arch-packages.yml) sets pkgver and the checksums, publishes
+# the package to the pacman-repo release and pushes this to the AUR; edit it here, not in the AUR
+# repository.
+
+pkgname=t2c-desktop-bin
+_appname=t2c
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Cast videos and IPTV streams to Chromecast and Nest receivers (desktop app)'
+arch=('x86_64')
+url='https://github.com/yschimke/t2c'
+# The repository has no license file yet.
+license=('LicenseRef-unknown')
+# The jpackage image bundles its own Java runtime; these are what that runtime and Skia load (the
+# .deb's Depends:, mapped to Arch packages), and ffmpeg, which probes and transcodes.
+depends=('alsa-lib' 'ffmpeg' 'fontconfig' 'freetype2' 'gcc-libs' 'glibc' 'libglvnd' 'libx11'
+         'libxext' 'libxi' 'libxrender' 'libxtst' 'xdg-utils' 'zlib')
+provides=("$_appname")
+conflicts=("$_appname")
+# Stripping breaks the bundled runtime's libraries.
+options=('!strip' '!debug')
+source=("$_appname-$pkgver.deb::$url/releases/download/v$pkgver/$_appname-$pkgver-linux-x64.deb"
+        "$_appname.desktop")
+sha256sums=('SKIP'
+            'SKIP')
+
+package() {
+  bsdtar -xf data.tar.* -C "$pkgdir"
+
+  # The .deb registers its menu entry from a post-install script, which pacman never runs, and
+  # that entry passes no file to the app: install one that does ("Open with" and file managers),
+  # with the icon where desktops look, and drop jpackage's copies.
+  rm "$pkgdir/opt/$_appname/lib/$_appname-$_appname.desktop" \
+    "$pkgdir/opt/$_appname/lib/$_appname-$_appname-MimeInfo.xml"
+  install -Dm644 "$_appname.desktop" "$pkgdir/usr/share/applications/$_appname.desktop"
+  install -Dm644 "$pkgdir/opt/$_appname/lib/$_appname.png" "$pkgdir/usr/share/pixmaps/$_appname.png"
+
+  install -dm755 "$pkgdir/usr/bin"
+  ln -s "/opt/$_appname/bin/$_appname" "$pkgdir/usr/bin/$_appname"
+}
