@@ -107,6 +107,35 @@ object HlsPlaylist {
     return variants
   }
 
+  /**
+   * [text], a master playlist, without the variants [keep] turns down, along with their
+   * `#EXT-X-STREAM-INF` lines. Unchanged if it would turn down every one.
+   */
+  fun filterMaster(text: String, baseUrl: String, keep: (Variant) -> Boolean): String {
+    val variants = parseMaster(text, baseUrl)
+    val kept = variants.map(keep)
+    if (kept.none { it } || kept.all { it }) return text
+    val out = StringBuilder()
+    var index = 0
+    var dropping = false
+    for (raw in text.lines()) {
+      val line = raw.trim()
+      when {
+        line.startsWith("#EXT-X-STREAM-INF:") -> {
+          dropping = !kept.getOrElse(index) { true }
+          index++
+          if (!dropping) out.append(raw).append('\n')
+        }
+        line.isEmpty() || line.startsWith("#") -> if (!dropping) out.append(raw).append('\n')
+        else -> {
+          if (!dropping) out.append(raw).append('\n')
+          dropping = false
+        }
+      }
+    }
+    return out.toString().trimEnd('\n') + if (text.endsWith("\n")) "\n" else ""
+  }
+
   fun parseMedia(text: String, baseUrl: String): Media {
     var target = 6.0
     var sequence = 0L

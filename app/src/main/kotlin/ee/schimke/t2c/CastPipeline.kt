@@ -101,6 +101,7 @@ object CastPipeline {
   private var server: MediaHttpServer? = null
   private var publishedPath: String? = null
   private var relayJob: Job? = null
+  private var transcodeJob: Job? = null
   private var relayInput: Closeable? = null
   private val resolver by lazy { SourceResolver(context, ::multicastLock) }
 
@@ -242,30 +243,62 @@ object CastPipeline {
           )
         }
       is CastPlan.Stream ->
-        if (plan.proxied) proxy(castSession, source, source.url ?: uri.toString())
-        else source.url ?: uri.toString()
+        if (plan.proxied) {
+          proxy(castSession, source, source.url ?: uri.toString(), plan.onlyFitting)
+        } else source.url ?: uri.toString()
       is CastPlan.Relay -> relay(castSession, source, plan)
-      is CastPlan.Convert -> {
-        _state.update { it.copy(stage = Stage.CONVERTING, progress = null) }
-        CastService.start(context, source.title, _state.value.deviceName)
-        val file = convertedFile(uri, plan)
-        if (!file.exists()) {
-          // Keep only the newest conversion in the cache.
-          file.parentFile?.listFiles()?.forEach { it.delete() }
-          val partial = File(file.parentFile, file.name + ".part")
-          Transcoder(context).convert(uri, source, plan, partial) { p ->
+      is CastPlan.Convert -> transcode(castSession, uri, source, plan)
+    }
+
+  /**
+   * Starts the transcode and returns, once its first fragments are written, an HLS playlist that
+   * grows with it: the receiver plays from the start while the phone encodes ahead of it. A video
+   * converted before is served from the cache at once.
+   */
+  private suspend fun transcode(
+    castSession: CastSession,
+    uri: Uri,
+    source: SourceInfo,
+    plan: CastPlan.Convert,
+  ): String {
+    _state.update { it.copy(stage = Stage.CONVERTING, progress = null) }
+    CastService.start(context, source.title, _state.value.deviceName)
+    val file = convertedFile(uri, plan)
+    val done = File(file.path + ".done")
+    val hls = ProgressiveHls(file)
+    if (file.exists() && done.exists()) {
+      hls.end()
+    } else {
+      // Keep only the newest conversion in the cache.
+      file.parentFile?.listFiles()?.forEach { it.delete() }
+      transcodeJob = scope.launch {
+        try {
+          Transcoder(context).convert(uri, source, plan, file) { p ->
             _state.update { it.copy(progress = p) }
           }
-          partial.renameTo(file)
+          withContext(Dispatchers.IO) {
+            done.createNewFile()
+            hls.end()
+          }
+          _state.update { it.copy(progress = null) }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          hls.failure = e
+          Log.w(TAG, "Transcode failed", e)
+          fail("The transcode failed: ${e.message ?: e.javaClass.simpleName}")
         }
-        serve(
-          castSession,
-          FileMedia(file, Mime.MP4),
-          source.title,
-          source.title.substringBeforeLast('.') + ".mp4",
-        )
+      }
+      // Two fragments (about 4 s) buffered before the receiver starts, so it doesn't stall at once.
+      while (!hls.ended && withContext(Dispatchers.IO) { hls.fragmentCount() } < 2) {
+        hls.failure?.let { throw IOException(it.message ?: "The transcode failed", it) }
+        delay(250)
       }
     }
+    val prefix = ensureServer().publish(hls.handler)
+    publishedPath = prefix
+    return baseUrl(castSession) + prefix + "v.m3u8"
+  }
 
   private suspend fun serve(
     castSession: CastSession,
@@ -291,9 +324,22 @@ object CastPipeline {
     return "http://${host.hostAddress}:${ensureServer().port}"
   }
 
-  /** The receiver fetches [url] through the phone, which adds the headers and CORS. */
-  private suspend fun proxy(castSession: CastSession, source: SourceInfo, url: String): String {
-    val prefix = ensureServer().publish(StreamProxy(Origin(source.headers)).handler)
+  /**
+   * The receiver fetches [url] through the phone, which adds the headers and CORS, and with
+   * [onlyFitting] leaves out the renditions the receiver can't play.
+   */
+  private suspend fun proxy(
+    castSession: CastSession,
+    source: SourceInfo,
+    url: String,
+    onlyFitting: Boolean = false,
+  ): String {
+    val receiver = _state.value.receiver
+    val keep =
+      if (onlyFitting && receiver != null) {
+        { v: HlsPlaylist.Variant -> Negotiator.variantPlays(v, source, receiver, checkSize = true) }
+      } else null
+    val prefix = ensureServer().publish(StreamProxy(Origin(source.headers), keep).handler)
     publishedPath = prefix
     CastService.start(context, source.title, _state.value.deviceName)
     return baseUrl(castSession) + prefix + StreamProxy.pathFor(url)
@@ -388,12 +434,14 @@ object CastPipeline {
         is CastPlan.Relay -> Mime.HLS
         is CastPlan.Stream -> if (source.kind == SourceKind.DASH) Mime.DASH else Mime.HLS
         is CastPlan.Direct -> source.containerMime ?: Mime.MP4
+        is CastPlan.Convert -> Mime.HLS
         else -> Mime.MP4
       }
     val live = source.live || plan is CastPlan.Relay
     val segments =
       when {
         plan is CastPlan.Relay -> SegmentFormat.TS
+        plan is CastPlan.Convert -> SegmentFormat.FMP4
         plan is CastPlan.Stream && source.kind == SourceKind.HLS -> source.segmentFormat
         else -> null
       }
@@ -423,7 +471,17 @@ object CastPipeline {
         }
         .build()
     client
-      .load(MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).build())
+      .load(
+        MediaLoadRequestData.Builder()
+          .setMediaInfo(info)
+          .setAutoplay(true)
+          .apply {
+            // A transcode is an EVENT playlist while it grows, which a receiver otherwise joins at
+            // its newest fragment, like a live stream: start from the beginning.
+            if (plan is CastPlan.Convert) setCurrentTime(0)
+          }
+          .build(),
+      )
       .setResultCallback { result ->
         if (!result.status.isSuccess) {
           fail("The receiver did not load the video (${result.status.statusCode})")
@@ -485,6 +543,8 @@ object CastPipeline {
     job = null
     relayJob?.cancel()
     relayJob = null
+    transcodeJob?.cancel()
+    transcodeJob = null
     // Unblocks a relay waiting on the network.
     relayInput?.let { input -> scope.launch(Dispatchers.IO) { runCatching { input.close() } } }
     relayInput = null
@@ -560,11 +620,14 @@ object CastPipeline {
   /** The cached output of [plan] for [uri]: the same video cast again needs no new transcode. */
   private fun convertedFile(uri: Uri, plan: CastPlan.Convert): File {
     val key =
-      MessageDigest.getInstance("SHA-256").digest("$uri|$plan".toByteArray()).take(12).joinToString(
-        "",
-      ) {
-        "%02x".format(it)
-      }
+      MessageDigest.getInstance("SHA-256")
+        .digest("fmp4|$uri|$plan".toByteArray())
+        .take(12)
+        .joinToString(
+          "",
+        ) {
+          "%02x".format(it)
+        }
     return File(File(context.cacheDir, "cast"), "$key.mp4")
   }
 

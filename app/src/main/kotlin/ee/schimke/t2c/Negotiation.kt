@@ -59,7 +59,21 @@ data class ReceiverCapabilities(
   val maxFrameRate: Int,
   val hdr: Boolean,
   val videoOut: Boolean = true,
+  /**
+   * The panel, for a receiver with its own screen: a transcode aims at it rather than at the decode
+   * limit, since pixels past the panel are only scaled away again.
+   */
+  val screenWidth: Int? = null,
+  val screenHeight: Int? = null,
 ) {
+  val screenLong: Int?
+    get() =
+      if (screenWidth != null && screenHeight != null) max(screenWidth, screenHeight) else null
+
+  val screenShort: Int?
+    get() =
+      if (screenWidth != null && screenHeight != null) min(screenWidth, screenHeight) else null
+
   companion object {
     private val commonAudio = setOf(Mime.AAC, Mime.MP3, Mime.OPUS, Mime.VORBIS, Mime.FLAC)
     private val containers = setOf(Mime.MP4, Mime.WEBM)
@@ -95,17 +109,36 @@ data class ReceiverCapabilities(
 
     val UHD_AV1 = UHD.copy(label = "4K HEVC/VP9/AV1", videoCodecs = UHD.videoCodecs + Mime.AV1)
 
-    /** A smart display: its screen is small, so there is no point sending it more than 720p. */
+    /**
+     * A Nest Hub (or the Home Hub it was first sold as): H.264 and VP9 up to 720p60, on a 1024×600
+     * panel.
+     */
     val SMART_DISPLAY =
       HD_H264.copy(
         label = "720p H.264/VP9",
         videoCodecs = setOf(Mime.AVC, Mime.VP8, Mime.VP9),
         maxWidth = 1280,
         maxHeight = 720,
+        maxFrameRate = 60,
+        screenWidth = 1024,
+        screenHeight = 600,
+      )
+
+    /**
+     * The Nest Hub Max: the same decoders as the Nest Hub, and a 1280×800 panel, so a 16:9 video
+     * fills its width at 1280×720 and a 16:10 one fills the panel.
+     */
+    val NEST_HUB_MAX =
+      SMART_DISPLAY.copy(
+        label = "Nest Hub Max",
+        maxWidth = 1280,
+        maxHeight = 800,
+        screenWidth = 1280,
+        screenHeight = 800,
       )
 
     /** The profiles the user can pick when the model guess is wrong. */
-    val choices = listOf(HD_H264, HD_GOOGLE_TV, UHD, UHD_AV1, SMART_DISPLAY)
+    val choices = listOf(HD_H264, HD_GOOGLE_TV, UHD, UHD_AV1, SMART_DISPLAY, NEST_HUB_MAX)
 
     /**
      * The capabilities a receiver has, from the model name it reports in its CastDevice. The Cast
@@ -122,6 +155,7 @@ data class ReceiverCapabilities(
           "chromecast ultra" in model -> UHD.copy(label = "Chromecast Ultra")
           "chromecast hd" in model -> HD_GOOGLE_TV.copy(label = "Chromecast with Google TV (HD)")
           "shield" in model -> UHD.copy(label = "NVIDIA SHIELD")
+          "hub max" in model -> NEST_HUB_MAX
           "nest hub" in model || "home hub" in model -> SMART_DISPLAY.copy(label = "Nest Hub")
           else ->
             HD_H264.copy(
@@ -211,7 +245,12 @@ sealed interface CastPlan {
    * An HLS or DASH stream the receiver fetches itself: from its origin, or through the phone when
    * [proxied] (the origin wants headers, or doesn't allow cross-origin requests).
    */
-  data class Stream(val proxied: Boolean, override val reasons: List<String>) : CastPlan
+  data class Stream(
+    val proxied: Boolean,
+    override val reasons: List<String>,
+    /** Offer the receiver only the HLS renditions it plays (it would otherwise try any). */
+    val onlyFitting: Boolean = false,
+  ) : CastPlan
 
   /**
    * A transport stream the phone re-cuts into live HLS, keeping the video as it is, and converting
@@ -296,11 +335,19 @@ object Negotiator {
         (!sizeOk || long > 1920) && Mime.HEVC in receiver.videoCodecs -> Mime.HEVC
         else -> Mime.AVC
       }
+    // When the video is re-encoded anyway, aim at the receiver's panel if it has one: encoding
+    // pixels the screen can't show only costs time and bandwidth.
+    val fitLong = receiver.screenLong?.takeIf { reencodeVideo }?.let { min(it, maxLong) } ?: maxLong
+    val fitShort =
+      receiver.screenShort?.takeIf { reencodeVideo }?.let { min(it, maxShort) } ?: maxShort
     val targetShort =
-      if (!sizeOk) {
-        val scale = min(maxLong.toDouble() / long, maxShort.toDouble() / short)
+      if (video != null && (long > fitLong || short > fitShort)) {
+        val scale = min(fitLong.toDouble() / long, fitShort.toDouble() / short)
         (short * scale).toInt() and 1.inv()
       } else null
+    if (targetShort != null && sizeOk) {
+      reasons += "Scaled to ${receiver.label}'s ${fitLong}×$fitShort screen while re-encoding"
+    }
     val reencodeAudio =
       audio != null && (forceConvert || !audioOk || audio !in Mime.mp4MuxableAudio)
     if (reencodeVideo && videoCodecOk && sizeOk && fpsOk && hdrOk && !forceConvert) {
@@ -341,27 +388,35 @@ object Negotiator {
         source.variants.ifEmpty {
           listOf(HlsPlaylist.Variant("", 0, source.width, source.height, emptyList()))
         }
-      // Without CODECS (common in IPTV playlists) the probe's codecs stand for every variant.
-      val playable = variants.any {
-        val video = if (it.codecs.isEmpty()) source.videoMime else it.videoMime
-        val audio = if (it.codecs.isEmpty()) source.audioMime else it.audioMime
-        videoOk(video) && audioOk(audio)
-      }
-      if (playable) {
-        val proxied = forceProxy || source.headers.isNotEmpty() || !source.corsOpen
+      val playable = variants.filter { variantPlays(it, source, receiver, checkSize = false) }
+      if (playable.isNotEmpty()) {
+        // Renditions it can't decode, or bigger than it shows: the receiver picks by bandwidth
+        // alone, so the phone hands it a master playlist without them.
+        val fitting = playable.filter { variantPlays(it, source, receiver, checkSize = true) }
+        val onlyFitting =
+          source.kind == SourceKind.HLS &&
+            fitting.isNotEmpty() &&
+            fitting.size < source.variants.size
+        val proxied = forceProxy || source.headers.isNotEmpty() || !source.corsOpen || onlyFitting
         val why =
           when {
             forceProxy -> "routed through this phone, as asked"
             source.headers.isNotEmpty() -> "through this phone, which adds the playlist's headers"
             !source.corsOpen -> "through this phone: the origin doesn't allow cross-origin requests"
+            onlyFitting -> "through this phone"
             else -> "from its origin"
           }
-        return CastPlan.Stream(
-          proxied,
-          listOf(
+        val reasons =
+          mutableListOf(
             "${receiver.label} plays this $kind ${if (source.live) "live stream" else "stream"} $why",
-          ),
-        )
+          )
+        if (onlyFitting) {
+          val best = fitting.maxBy { it.bandwidth }
+          reasons +=
+            "Offered only the ${fitting.size} of ${source.variants.size} renditions it plays" +
+              (if (best.height > 0) ", up to ${best.width}×${best.height}" else "")
+        }
+        return CastPlan.Stream(proxied, reasons, onlyFitting)
       }
       val reasons = mutableListOf<String>()
       if (!videoOk(source.videoMime))
@@ -421,6 +476,42 @@ object Negotiator {
         "This phone has no ${codecName(audio)} decoder: the audio goes as it is, and may be silent"
     }
     return CastPlan.Relay(convert && phoneDecodes(audio), reasons)
+  }
+
+  /**
+   * Whether [receiver] plays [variant]: its codecs, or the probe's when the playlist gives none
+   * (common in IPTV), and with [checkSize] its resolution when the playlist gives one.
+   */
+  fun variantPlays(
+    variant: HlsPlaylist.Variant,
+    source: SourceInfo,
+    receiver: ReceiverCapabilities,
+    checkSize: Boolean,
+  ): Boolean {
+    val video = if (variant.codecs.isEmpty()) source.videoMime else variant.videoMime
+    val audio = if (variant.codecs.isEmpty()) source.audioMime else variant.audioMime
+    if (video != null && video !in receiver.videoCodecs) return false
+    if (audio != null && audio !in receiver.audioCodecs) return false
+    if (!checkSize || variant.width <= 0 || variant.height <= 0) return true
+    val long = max(variant.width, variant.height)
+    val short = min(variant.width, variant.height)
+    return long <= max(receiver.maxWidth, receiver.maxHeight) &&
+      short <= min(receiver.maxWidth, receiver.maxHeight)
+  }
+
+  /**
+   * The video bitrate for a transcode: about 0.1 bit per pixel per frame for H.264, which looks
+   * clean on a TV at a normal distance, and 60% of that for HEVC. Variable bitrate, so still scenes
+   * cost less.
+   */
+  fun videoBitrate(source: SourceInfo, plan: CastPlan.Convert): Int {
+    val (long, short) = displaySides(source)
+    val outShort = plan.shortSide ?: short
+    val outLong = if (short > 0) long.toLong() * outShort / short else 1920L
+    val fps = (plan.frameRate?.toFloat() ?: source.frameRate ?: 30f).coerceIn(24f, 60f)
+    val bitsPerPixel = if (plan.videoMime == Mime.HEVC) 0.06 else 0.1
+    val bitrate = outLong * outShort.coerceAtLeast(1) * fps * bitsPerPixel
+    return bitrate.toLong().coerceIn(1_500_000L, 25_000_000L).toInt()
   }
 
   /** The long and short sides of the picture as it is shown. */

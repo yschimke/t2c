@@ -1,6 +1,7 @@
 package ee.schimke.t2c
 
 import android.content.Context
+import android.media.MediaCodecInfo
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -12,19 +13,28 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.InAppFragmentedMp4Muxer
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 
-/** Writes the MP4 a [CastPlan.Convert] describes, with Media3 Transformer. */
+/**
+ * Writes the MP4 a [CastPlan.Convert] describes, with Media3 Transformer, as fragmented MP4: each
+ * 2-second fragment is on disk as soon as it is encoded, so [ProgressiveHls] can serve it while the
+ * rest is still being written. Only the tracks the plan names are re-encoded; the others are
+ * copied. Media3's default encoder setup already picks a hardware encoder and asks it to run as
+ * fast as it can rather than in real time.
+ */
 @OptIn(UnstableApi::class)
 class Transcoder(private val context: Context) {
   /** Runs on the main thread (Transformer's looper); [onProgress] gets 0..1 when it is known. */
@@ -38,7 +48,24 @@ class Transcoder(private val context: Context) {
     val handler = Handler(Looper.getMainLooper())
     lateinit var poll: Runnable
 
-    val builder = Transformer.Builder(context)
+    val builder =
+      Transformer.Builder(context)
+        // The muxer closes a fragment at the first keyframe past this, so it sits under the
+        // keyframe interval: fragments then end on every keyframe, 2 s apart.
+        .setMuxerFactory(InAppFragmentedMp4Muxer.Factory(FRAGMENT_MS * 3 / 4))
+        .setEncoderFactory(
+          DefaultEncoderFactory.Builder(context)
+            .setRequestedVideoEncoderSettings(
+              VideoEncoderSettings.Builder()
+                .setBitrate(Negotiator.videoBitrate(info, plan))
+                .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                // A keyframe per fragment: segments start on time, and seeking lands near.
+                .setiFrameIntervalSeconds(FRAGMENT_MS / 1000f)
+                .build(),
+            )
+            .setEnableFallback(true)
+            .build(),
+        )
     plan.videoMime?.let(builder::setVideoMimeType)
     plan.audioMime?.let(builder::setAudioMimeType)
     val transformer =
@@ -111,5 +138,9 @@ class Transcoder(private val context: Context) {
         output.delete()
       }
     }
+  }
+
+  companion object {
+    const val FRAGMENT_MS = 2000L
   }
 }

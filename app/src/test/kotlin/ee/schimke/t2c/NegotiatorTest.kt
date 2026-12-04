@@ -258,4 +258,104 @@ class NegotiatorTest {
     assertThat(plan).isInstanceOf(CastPlan.Unsupported::class.java)
     assertThat(plan.reasons.joinToString()).contains("MPEG-2")
   }
+
+  private val hubMax = ReceiverCapabilities.forModel("Google Nest Hub Max", videoOut = true)
+
+  @Test
+  fun `the Nest Hub Max is told apart from the Nest Hub`() {
+    assertThat(hubMax).isEqualTo(ReceiverCapabilities.NEST_HUB_MAX)
+    assertThat(ReceiverCapabilities.forModel("Google Nest Hub", true).screenWidth).isEqualTo(1024)
+    assertThat(ReceiverCapabilities.forModel("Google Home Hub", true).label).isEqualTo("Nest Hub")
+  }
+
+  @Test
+  fun `the Hub Max plays 720p VP9 and 1280x800 H264 as they are, at 60 fps`() {
+    assertThat(Negotiator.plan(source(Mime.WEBM, Mime.VP9, Mime.OPUS, 1280, 720, 60f), hubMax))
+      .isInstanceOf(CastPlan.Direct::class.java)
+    assertThat(Negotiator.plan(source(width = 1280, height = 800, fps = 50f), hubMax))
+      .isInstanceOf(CastPlan.Direct::class.java)
+  }
+
+  @Test
+  fun `1080p goes to the Hub Max at 720p, filling its panel's width`() {
+    val plan = Negotiator.plan(source(), hubMax) as CastPlan.Convert
+    assertThat(plan.videoMime).isEqualTo(Mime.AVC)
+    assertThat(plan.shortSide).isEqualTo(720)
+    assertThat(plan.audioMime).isNull()
+  }
+
+  @Test
+  fun `a transcode for a Nest Hub aims at its 1024x600 screen`() {
+    val hub = ReceiverCapabilities.forModel("Google Nest Hub", true)
+    // HEVC must be re-encoded anyway: 720p would fit the decoder, but the panel shows 1024×576.
+    val plan = Negotiator.plan(source(video = Mime.HEVC, width = 1280, height = 720), hub)
+    assertThat((plan as CastPlan.Convert).shortSide).isEqualTo(576)
+    // Video that plays as it is isn't touched for the screen's sake: only the audio changes.
+    val audioOnly =
+      Negotiator.plan(source(audio = Mime.AC3, width = 1280, height = 720), hub) as CastPlan.Convert
+    assertThat(audioOnly.videoMime).isNull()
+    assertThat(audioOnly.shortSide).isNull()
+  }
+
+  @Test
+  fun `HLS renditions the Hub Max can't show are left out, through the phone`() {
+    val variants =
+      listOf(
+        HlsPlaylist.Variant(
+          "https://o/1080.m3u8",
+          6_000_000,
+          1920,
+          1080,
+          listOf("avc1.640028", "mp4a.40.2"),
+        ),
+        HlsPlaylist.Variant(
+          "https://o/720.m3u8",
+          3_000_000,
+          1280,
+          720,
+          listOf("avc1.64001f", "mp4a.40.2"),
+        ),
+        HlsPlaylist.Variant(
+          "https://o/hevc.m3u8",
+          2_000_000,
+          1280,
+          720,
+          listOf("hvc1.1.6.L93.B0", "mp4a.40.2"),
+        ),
+      )
+    val hls =
+      SourceInfo(
+        "tv",
+        null,
+        Mime.AVC,
+        Mime.AAC,
+        1920,
+        1080,
+        kind = SourceKind.HLS,
+        variants = variants,
+        corsOpen = true,
+        remote = true,
+      )
+    val plan = Negotiator.plan(hls, hubMax) as CastPlan.Stream
+    assertThat(plan.proxied).isTrue()
+    assertThat(plan.onlyFitting).isTrue()
+    assertThat(variants.filter { Negotiator.variantPlays(it, hls, hubMax, checkSize = true) })
+      .containsExactly(variants[1])
+    // A 4K TV takes them all straight from the origin.
+    val direct = Negotiator.plan(hls, uhd) as CastPlan.Stream
+    assertThat(direct.proxied).isFalse()
+    assertThat(direct.onlyFitting).isFalse()
+  }
+
+  @Test
+  fun `the bitrate follows the output size, frame rate and codec`() {
+    val p720 = Negotiator.plan(source(), hubMax) as CastPlan.Convert
+    assertThat(Negotiator.videoBitrate(source(), p720)).isEqualTo(2_764_800)
+    val hevc4k = CastPlan.Convert(Mime.HEVC, null, null, null, false, emptyList())
+    assertThat(Negotiator.videoBitrate(source(width = 3840, height = 2160), hevc4k))
+      .isEqualTo(14_929_920)
+    val tiny = CastPlan.Convert(Mime.AVC, null, null, null, false, emptyList())
+    assertThat(Negotiator.videoBitrate(source(width = 320, height = 240), tiny))
+      .isEqualTo(1_500_000)
+  }
 }

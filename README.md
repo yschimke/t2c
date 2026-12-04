@@ -18,11 +18,16 @@ same network, and transcodes it first when the receiver can't play it as it is.
   | Google TV Streamer | 4K, HEVC/VP9/AV1, HDR |
   | Chromecast Ultra, SHIELD | 4K, HEVC/VP9, HDR |
   | Chromecast with Google TV (HD) | 1080p60, HEVC/VP9/AV1, HDR |
-  | Nest Hub | 720p, H.264/VP9 |
+  | Nest Hub Max | 1280×800 panel; H.264/VP9 up to 720p60 and 1280×800 |
+  | Nest Hub (and Home Hub) | 1024×600 panel; H.264/VP9 up to 720p60 |
   | Anything else (older Chromecasts, TVs with Chromecast built-in) | 1080p30 H.264 |
 
   The 4K Chromecast with Google TV reports itself as plain "Chromecast", so it gets the baseline
-  profile too. The screen lets you pick a different profile, or force a transcode.
+  profile too. On a smart display, video that has to be re-encoded anyway is scaled to fit the
+  panel: a 1080p video goes to a Nest Hub Max as 1280×720 and to a Nest Hub as 1024×576. Video that
+  already plays is left as it is. For an HLS stream with renditions the receiver can't decode, or
+  bigger than it takes (a 1080p or HEVC rendition for a Hub), the phone offers it only the ones that
+  fit, since a receiver picks by bandwidth alone. The screen lets you pick a different profile, or force a transcode.
 
   The app reads the source's container, codecs, size, frame rate and HDR with `MediaExtractor`,
   then picks one of these plans:
@@ -30,7 +35,8 @@ same network, and transcodes it first when the receiver can't play it as it is.
     the URL itself. For a local file the phone serves the bytes.
   - **Remux.** The codecs are fine but the container isn't (for example H.264 + AAC in MKV). The
     samples are copied into an MP4 without re-encoding, which takes seconds.
-  - **Transcode.** It runs Media3 Transformer and re-encodes only the tracks that need it:
+  - **Transcode.** It runs Media3 Transformer and re-encodes only the tracks that need it (an AC-3
+    soundtrack re-encodes the audio and copies the video):
     - video: H.264, or HEVC for a 4K receiver;
     - audio: AAC (for example from AC-3, DTS or Vorbis);
     - other changes when needed: scaling down to fit, dropping frames to the receiver's frame-rate
@@ -39,6 +45,15 @@ same network, and transcodes it first when the receiver can't play it as it is.
   unguessable path. It supports `GET`/`HEAD`, single byte ranges (the receiver seeks with these),
   keep-alive and CORS. The phone's address is taken from the network interface that routes to the
   receiver. A foreground service and a Wi-Fi lock keep the server running while the screen is off.
+- **Fast start.** A remux or transcode is written as fragmented MP4: a fragment each 2 seconds,
+  starting at a keyframe. While it is written, the phone serves it as a growing HLS playlist, so
+  the receiver starts after the first two fragments (a few seconds) instead of at the end. The
+  encoder runs on the phone's hardware codec, as fast as it can rather than in real time, at a
+  variable bitrate sized to the output (about 0.1 bit per pixel per frame for H.264, 60% of that for
+  HEVC: 2.8 Mbit/s for 720p30).
+- **Cast straight away.** When another app opens a video with t2c, it casts without asking: to the
+  device already connected, else the one cast to last, else the only one on the network. With
+  several devices and none used before, it shows the list. A switch on the screen turns this off.
 - **Controls.** The screen has play/pause, seek and stop. The Cast framework also shows its own
   media notification and lock-screen controls.
 
@@ -82,9 +97,8 @@ Not supported:
 
 ## Limits
 
-- Playback starts only after the transcode finishes; the transcoded file isn't streamed while it
-  is still being written. A remux takes seconds, but a full transcode takes about as long as the
-  video on a mid-range phone.
+- While a transcode runs, the receiver can only seek within what is already encoded. Most phones
+  encode 720p and 1080p H.264 several times faster than real time, so playback keeps ahead.
 - Only the first audio track is kept, and subtitles are not sent.
 - An `http(s)` file that needs a transcode is downloaded through Transformer, which doesn't send a
   channel's headers.

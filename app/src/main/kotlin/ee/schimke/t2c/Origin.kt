@@ -132,7 +132,11 @@ object Sniffer {
  * resolve under it. A URL `https://cdn.example/a/b.m3u8?t=1` is served as
  * `<prefix>https/cdn.example/a/b.m3u8?t=1`.
  */
-class StreamProxy(private val origin: Origin) {
+class StreamProxy(
+  private val origin: Origin,
+  /** Drops the HLS renditions this turns down from master playlists. */
+  private val keepVariant: ((HlsPlaylist.Variant) -> Boolean)? = null,
+) {
   val handler = RouteHandler { subPath, request ->
     val url = originUrl(subPath) ?: return@RouteHandler Reply.Status(404)
     val response = origin.get(url, range = request.headers["range"])
@@ -140,7 +144,11 @@ class StreamProxy(private val origin: Origin) {
       "http://${request.headers["host"]}" + request.path.removeSuffix(subPath.substringBefore('?'))
     val type = response.contentType
     if (isManifest(type, url) && response.code < 300) {
-      val text = rewrite(response.text(), prefix, response.url)
+      var text = response.text()
+      if (keepVariant != null && HlsPlaylist.isMaster(text)) {
+        text = HlsPlaylist.filterMaster(text, response.url, keepVariant)
+      }
+      text = rewrite(text, prefix, response.url)
       Reply.Bytes(
         text.toByteArray(),
         type ?: if (url.contains(".mpd")) Mime.DASH else "application/vnd.apple.mpegurl",

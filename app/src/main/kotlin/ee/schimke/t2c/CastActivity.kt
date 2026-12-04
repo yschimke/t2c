@@ -5,6 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -58,6 +61,12 @@ class CastActivity : ComponentActivity() {
   private var castError by mutableStateOf<String?>(null)
   private var selector: MediaRouteSelector? = null
   private val router by lazy { MediaRouter.getInstance(this) }
+  private val prefs by lazy { getSharedPreferences("t2c", MODE_PRIVATE) }
+  private val handler = Handler(Looper.getMainLooper())
+  private var autoCast by mutableStateOf(true)
+
+  /** Until when an "Open with" still waits to cast to the default device, or 0. */
+  private var autoCastUntil = 0L
 
   private val routerCallback =
     object : MediaRouter.Callback() {
@@ -71,12 +80,24 @@ class CastActivity : ComponentActivity() {
         router: MediaRouter,
         route: MediaRouter.RouteInfo,
         reason: Int,
-      ) = refresh()
+      ) {
+        // The device last cast to is the default for the next "Open with".
+        val selector = selector
+        if (!route.isDefault && selector != null && route.matchesSelector(selector)) {
+          prefs
+            .edit()
+            .putString(LAST_ROUTE_ID, route.id)
+            .putString(LAST_ROUTE_NAME, route.name)
+            .apply()
+        }
+        refresh()
+      }
     }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     CastPipeline.init(this)
+    autoCast = prefs.getBoolean(AUTO_CAST, true)
     CastContext.getSharedInstance(this, Executors.newSingleThreadExecutor())
       .addOnSuccessListener(this) { cast ->
         CastPipeline.attach(cast)
@@ -105,6 +126,11 @@ class CastActivity : ComponentActivity() {
     super.onStop()
   }
 
+  override fun onDestroy() {
+    handler.removeCallbacksAndMessages(null)
+    super.onDestroy()
+  }
+
   private fun startDiscovery() {
     val selector = selector ?: return
     router.addCallback(selector, routerCallback, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
@@ -118,11 +144,51 @@ class CastActivity : ComponentActivity() {
       router.routes.filter {
         !it.isDefault && !it.isBluetooth && it.isEnabled && it.matchesSelector(selector)
       }
+    castToDefault(alone = false)
   }
 
   private fun handle(intent: Intent?) {
     val (uri, type) = sourceOf(intent) ?: return
     CastPipeline.setSource(uri, type)
+    if (autoCast) {
+      // Opened as another app's player: cast to the default device without asking. The pipeline
+      // starts by itself once a session is up.
+      autoCastUntil = SystemClock.elapsedRealtime() + AUTO_CAST_WAIT_MS
+      castToDefault(alone = false)
+      handler.postDelayed({ castToDefault(alone = true) }, 3_000)
+      handler.postDelayed({ castToDefault(alone = true) }, 8_000)
+    }
+  }
+
+  /**
+   * Connects to the default cast device while an "Open with" waits for one: the one already
+   * connected, else the one cast to last, else, once discovery has had a few seconds ([alone]), the
+   * only one on the network. With several and none used before, the list is left to the user.
+   */
+  private fun castToDefault(alone: Boolean) {
+    if (autoCastUntil == 0L) return
+    if (SystemClock.elapsedRealtime() > autoCastUntil) {
+      autoCastUntil = 0
+      return
+    }
+    val selector = selector ?: return
+    val selected = router.selectedRoute
+    if (
+      CastPipeline.state.value.deviceName != null ||
+        (!selected.isDefault && selected.matchesSelector(selector))
+    ) {
+      autoCastUntil = 0
+      return
+    }
+    val lastId = prefs.getString(LAST_ROUTE_ID, null)
+    val lastName = prefs.getString(LAST_ROUTE_NAME, null)
+    val target =
+      routes.firstOrNull { it.id == lastId }
+        ?: routes.firstOrNull { it.name == lastName }
+        ?: routes.singleOrNull()?.takeIf { alone }
+        ?: return
+    autoCastUntil = 0
+    router.selectRoute(target)
   }
 
   @Suppress("DEPRECATION")
@@ -280,6 +346,7 @@ class CastActivity : ComponentActivity() {
           }
           state.detected?.let { Text("Detected: ${it.label}") }
           ProfilePicker(state)
+          AutoCastSwitch()
         } else if (routes.isEmpty()) {
           Text("Looking for cast devices on this network…")
         } else {
@@ -288,8 +355,23 @@ class CastActivity : ComponentActivity() {
               Text(route.name)
             }
           }
+          AutoCastSwitch()
         }
       }
+    }
+  }
+
+  @Composable
+  private fun AutoCastSwitch() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Text("Cast to the last device when another app opens a video", Modifier.weight(1f))
+      Switch(
+        checked = autoCast,
+        onCheckedChange = {
+          autoCast = it
+          prefs.edit().putBoolean(AUTO_CAST, it).apply()
+        },
+      )
     }
   }
 
@@ -360,7 +442,9 @@ class CastActivity : ComponentActivity() {
             Stage.LOADING -> "Sending to ${state.deviceName}"
             Stage.BUFFERING -> "Buffering"
             Stage.PLAYING ->
-              "Playing on ${state.deviceName}" + (state.relay?.let { " · $it" } ?: "")
+              "Playing on ${state.deviceName}" +
+                (state.relay?.let { " · $it" } ?: "") +
+                (state.progress?.let { " · transcoded ${(it * 100).roundToInt()}%" } ?: "")
             Stage.PAUSED -> "Paused"
             Stage.ENDED -> "Finished"
             Stage.FAILED -> state.message ?: "Failed"
@@ -444,6 +528,13 @@ class CastActivity : ComponentActivity() {
     if (plan.toneMapHdr) parts += "SDR"
     parts += Negotiator.codecName(plan.audioMime ?: source?.audioMime)
     return parts.joinToString(" · ")
+  }
+
+  private companion object {
+    const val AUTO_CAST = "auto_cast"
+    const val LAST_ROUTE_ID = "last_route_id"
+    const val LAST_ROUTE_NAME = "last_route_name"
+    const val AUTO_CAST_WAIT_MS = 15_000L
   }
 
   private fun time(ms: Long): String {

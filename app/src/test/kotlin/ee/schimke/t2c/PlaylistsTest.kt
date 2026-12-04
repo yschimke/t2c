@@ -218,4 +218,33 @@ class PlaylistsTest {
     assertThat(UdpTsInputStream.rtpHeaderLength(ts, ts.size)).isEqualTo(0)
     assertThat(UdpTsInputStream.uriOf("udp://@239.1.2.3:5000").host).isEqualTo("239.1.2.3")
   }
+
+  @Test
+  fun `a master playlist keeps only the renditions asked for`() {
+    val master =
+      """
+      #EXTM3U
+      #EXT-X-INDEPENDENT-SEGMENTS
+      #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080
+      1080/index.m3u8
+      #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720
+      720/index.m3u8
+      #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=300000,URI="iframes.m3u8"
+      """
+        .trimIndent() + "\n"
+    val out = HlsPlaylist.filterMaster(master, "https://o/tv/master.m3u8") { it.height <= 800 }
+    assertThat(out)
+      .isEqualTo(
+        """
+        #EXTM3U
+        #EXT-X-INDEPENDENT-SEGMENTS
+        #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720
+        720/index.m3u8
+        #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=300000,URI="iframes.m3u8"
+        """
+          .trimIndent() + "\n",
+      )
+    // Turning every one down would leave nothing to play: it stays as it was.
+    assertThat(HlsPlaylist.filterMaster(master, "https://o/m.m3u8") { false }).isEqualTo(master)
+  }
 }
