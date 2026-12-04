@@ -67,8 +67,17 @@ abstract class StreamResolver(
   }
 
   /** A channel list from an M3U file's text, or null if it isn't one. */
-  protected fun channelsIn(text: String, name: String, baseUrl: String? = null): Resolved? {
-    if (!text.trimStart(BOM, ' ', '\r', '\n').startsWith("#EXTM3U")) return null
+  /**
+   * Channels in an M3U [text], or null when it isn't one. [headerRequired] false accepts a plain
+   * URL list without `#EXTM3U`, for input already known to be a playlist by name or type.
+   */
+  protected fun channelsIn(
+    text: String,
+    name: String,
+    baseUrl: String? = null,
+    headerRequired: Boolean = true,
+  ): Resolved? {
+    if (headerRequired && !text.trimStart(BOM, ' ', '\r', '\n').startsWith("#EXTM3U")) return null
     val channels = M3uParser.parse(text, baseUrl)
     if (channels.isEmpty()) throw IOException("$name has no channels")
     return Resolved.Channels(name, channels)
