@@ -233,4 +233,20 @@ class FfmpegTest {
     assertThat(error).hasMessageThat().contains("did not finish")
     assertThat(System.currentTimeMillis() - started).isLessThan(10_000L)
   }
+
+  @Test
+  fun aLocalMasterWithNetworkRenditionsListsThem() {
+    val master =
+      temp.newFile("remote.m3u8").apply {
+        writeText(
+          "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n" +
+            "https://example.com/low.m3u8\n" +
+            "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720\n" +
+            "https://example.com/high.m3u8\n",
+        )
+      }
+    val resolved = DesktopResolver(temp.newFolder()).resolve(master.path, null, emptyMap(), null)
+    assertThat((resolved as Resolved.Channels).channels.map { it.url })
+      .containsExactly("https://example.com/low.m3u8", "https://example.com/high.m3u8")
+  }
 }

@@ -33,7 +33,10 @@ class DesktopResolver(tempDir: File) : StreamResolver({ null }, tempDir) {
     val head = file.inputStream().use { it.readNBytes(16) }
     if (looksLikePlaylist || String(head, Charsets.UTF_8).trimStart(BOM).startsWith("#EXTM3U")) {
       val text = file.readText()
-      if (isHls(text)) return Resolved.Source(localHls(file, text, title ?: name))
+      if (isHls(text))
+        localHls(file, text, title ?: name)?.let {
+          return Resolved.Source(it)
+        }
       return channelsIn(text, name, file.toURI().toString(), headerRequired = !looksLikePlaylist)
         ?: throw IOException("$name isn't a channel list")
     }
@@ -45,13 +48,17 @@ class DesktopResolver(tempDir: File) : StreamResolver({ null }, tempDir) {
 
   /**
    * An HLS presentation on disk: the receiver gets its playlists and segments from this computer,
-   * read in place, so it plays as one video rather than as a list of segment "channels".
+   * read in place, so it plays as one video rather than as a list of segment "channels". Null when
+   * its renditions aren't local.
    */
-  private fun localHls(file: File, text: String, title: String): SourceInfo {
+  private fun localHls(file: File, text: String, title: String): SourceInfo? {
     val base = file.toURI().toString()
     val variants =
       if (HlsPlaylist.isMaster(text)) HlsPlaylist.parseMaster(text, base) else emptyList()
     val best = variants.maxByOrNull { it.bandwidth }
+    // A master on disk whose renditions are on the network: those open as channels, each resolved
+    // over HTTP when picked.
+    if (variants.any { !it.url.startsWith("file:", ignoreCase = true) }) return null
     val mediaFile = best?.let { fileOf(it.url) } ?: file
     val media = HlsPlaylist.parseMedia(mediaFile.readText(), mediaFile.toURI().toString())
     val first = media.segments.firstOrNull() ?: throw IOException("${file.name} has no segments")
