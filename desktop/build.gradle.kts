@@ -11,7 +11,7 @@ plugins {
   alias(libs.plugins.ktfmt)
 }
 
-val desktopVersion = "0.1.0" // x-release-please-version
+val desktopVersion = "0.1.1" // x-release-please-version
 // The release workflow passes the tag (-PdesktopVersion=1.2.3); release-please keeps the default in
 // step for local builds.
 val distributionVersion = providers.gradleProperty("desktopVersion").getOrElse(desktopVersion)
