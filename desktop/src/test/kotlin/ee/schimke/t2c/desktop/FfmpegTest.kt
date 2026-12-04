@@ -7,6 +7,8 @@ import ee.schimke.t2c.Negotiator
 import ee.schimke.t2c.ProgressiveHls
 import ee.schimke.t2c.ReceiverCapabilities
 import ee.schimke.t2c.Resolved
+import ee.schimke.t2c.SegmentFormat
+import ee.schimke.t2c.SourceKind
 import ee.schimke.t2c.TsProbe
 import java.io.BufferedInputStream
 import java.io.File
@@ -144,5 +146,91 @@ class FfmpegTest {
     val encoder = Ffmpeg.encoderFor(Mime.AVC)
     assertThat(encoder.name)
       .endsWith(if (encoder.hardware) encoder.name.substringAfter('_') else "x264")
+  }
+
+  /** An HLS presentation on disk: a master with one 720p rendition, 2 s TS segments. */
+  private fun localHls(): File {
+    val dir = temp.newFolder("show")
+    val source = sample("src.mp4", "libx264", "mp2")
+    val (code, _) =
+      Ffmpeg.run(
+        listOf(
+          Ffmpeg.ffmpeg,
+          "-hide_banner",
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          source.absolutePath,
+          "-c:v",
+          "copy",
+          "-c:a",
+          "copy",
+          "-f",
+          "hls",
+          "-hls_time",
+          "2",
+          "-hls_playlist_type",
+          "vod",
+          "-master_pl_name",
+          "master.m3u8",
+          File(dir, "v.m3u8").absolutePath,
+        ),
+        120,
+      )
+    assertThat(code).isEqualTo(0)
+    return File(dir, "master.m3u8")
+  }
+
+  @Test
+  fun localHlsIsOnePresentationNotChannels() {
+    val master = localHls()
+    val resolver = DesktopResolver(temp.newFolder())
+    val resolved = resolver.resolve(master.absolutePath, null, emptyMap(), null)
+    val info = (resolved as Resolved.Source).info
+    assertThat(info.kind).isEqualTo(SourceKind.HLS)
+    assertThat(info.segmentFormat).isEqualTo(SegmentFormat.TS)
+    assertThat(info.live).isFalse()
+    assertThat(info.durationMs).isIn(6000L..8000L)
+    assertThat(info.videoMime).isEqualTo(Mime.AVC)
+    assertThat(info.audioMime).isEqualTo(Mime.MP2)
+    // The receiver lacks MP2: the relay reads the presentation through ffmpeg, audio to AAC.
+    val plan = Negotiator.plan(info, ReceiverCapabilities.HD_H264) { true }
+    assertThat(plan).isInstanceOf(CastPlan.Relay::class.java)
+    BufferedInputStream(Ffmpeg.tsFrom(master.absolutePath, convertAudio = true)).use {
+      val layout = TsProbe.probe(it)!!
+      assertThat(layout.videoMime).isEqualTo(Mime.AVC)
+      assertThat(layout.audioMime).isEqualTo(Mime.AAC)
+    }
+
+    val media = resolver.resolve(File(master.parentFile, "v.m3u8").path, null, emptyMap(), null)
+    assertThat((media as Resolved.Source).info.kind).isEqualTo(SourceKind.HLS)
+  }
+
+  @Test
+  fun aStalledProcessTimesOut() {
+    val started = System.currentTimeMillis()
+    // Reads an endless test source and never closes its output.
+    val error = runCatching {
+      Ffmpeg.run(
+        listOf(
+          Ffmpeg.ffmpeg,
+          "-v",
+          "error",
+          "-re",
+          "-f",
+          "lavfi",
+          "-i",
+          "testsrc2",
+          "-f",
+          "null",
+          "-",
+        ),
+        timeoutSeconds = 2,
+      )
+    }
+      .exceptionOrNull()
+    assertThat(error).hasMessageThat().contains("did not finish")
+    assertThat(System.currentTimeMillis() - started).isLessThan(10_000L)
   }
 }

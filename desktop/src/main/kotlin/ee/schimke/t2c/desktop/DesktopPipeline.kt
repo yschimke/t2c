@@ -12,7 +12,9 @@ import ee.schimke.t2c.Negotiator
 import ee.schimke.t2c.Origin
 import ee.schimke.t2c.ProgressiveHls
 import ee.schimke.t2c.ReceiverCapabilities
+import ee.schimke.t2c.Reply
 import ee.schimke.t2c.Resolved
+import ee.schimke.t2c.RouteHandler
 import ee.schimke.t2c.SegmentFormat
 import ee.schimke.t2c.SourceInfo
 import ee.schimke.t2c.SourceKind
@@ -27,6 +29,8 @@ import java.io.File
 import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.URI
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 import java.util.prefs.Preferences
@@ -36,6 +40,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -101,7 +106,8 @@ class DesktopPipeline(
   val state: StateFlow<DesktopState> = _state
 
   private val resolver = DesktopResolver(cacheDir.also { it.mkdirs() })
-  private var channel: CastChannel? = null
+  @Volatile private var channel: CastChannel? = null
+  private var connectJob: Job? = null
   private var job: Job? = null
   private var workJob: Job? = null
   private var relayInput: Closeable? = null
@@ -189,15 +195,16 @@ class DesktopPipeline(
       )
     }
     replan()
-    scope.launch {
+    connectJob = scope.launch {
+      var cast: CastChannel? = null
       try {
-        val cast =
+        cast =
           CastChannel(
             device.host,
             device.port,
             onMedia = ::onMedia,
             onClosed = { e ->
-              if (channel != null) {
+              if (channel === cast) {
                 channel = null
                 cancelCast()
                 _state.update { it.copy(device = null, detected = null, plan = null) }
@@ -207,12 +214,17 @@ class DesktopPipeline(
             },
           )
         withContext(Dispatchers.IO) { cast.connect() }
+        // Disconnected, or another receiver picked, while this one was connecting.
+        ensureActive()
         channel = cast
+        connectJob = null
         _state.update { it.copy(stage = Stage.IDLE) }
         startCast()
       } catch (e: CancellationException) {
+        if (channel !== cast) cast?.close()
         throw e
       } catch (e: Exception) {
+        cast?.close()
         _state.update { it.copy(device = null, detected = null) }
         fail("Could not connect to ${device.name}: ${e.message ?: e.javaClass.simpleName}")
       }
@@ -220,6 +232,11 @@ class DesktopPipeline(
   }
 
   fun disconnect() {
+    connectJob?.let {
+      it.cancel()
+      connectJob = null
+      _state.update { s -> s.copy(device = null, detected = null, plan = null, stage = Stage.IDLE) }
+    }
     val cast = channel ?: return
     channel = null
     cancelCast()
@@ -306,8 +323,11 @@ class DesktopPipeline(
           }
         }
       is CastPlan.Stream ->
-        if (plan.proxied) proxy(device, source, source.url ?: location, plan.onlyFitting)
-        else source.url ?: location
+        when {
+          !source.remote -> serveDirectory(device, source, plan.onlyFitting)
+          plan.proxied -> proxy(device, source, source.url ?: location, plan.onlyFitting)
+          else -> source.url ?: location
+        }
       is CastPlan.Relay -> relay(device, source, plan)
       is CastPlan.Convert -> transcode(device, location, source, plan)
     }
@@ -370,14 +390,70 @@ class DesktopPipeline(
     return baseUrl(device) + prefix + StreamProxy.pathFor(url)
   }
 
+  /**
+   * A local HLS presentation, served from its directory: playlists, init sections and segments, by
+   * their paths relative to the playlist. With [onlyFitting], masters list only what plays.
+   */
+  private suspend fun serveDirectory(
+    device: CastDevice,
+    source: SourceInfo,
+    onlyFitting: Boolean,
+  ): String {
+    val playlist =
+      DesktopResolver.fileOf(source.url ?: throw IOException("No playlist")).canonicalFile
+    val dir = playlist.parentFile
+    val receiver = _state.value.receiver
+    val handler = RouteHandler { subPath, _ ->
+      val relative = runCatching { URI("/" + subPath.substringBefore('?')).path }.getOrNull()
+      val file = relative?.let { File(dir, it).canonicalFile }
+      if (file == null || !file.path.startsWith(dir.path + File.separator) || !file.isFile) {
+        Reply.Status(404)
+      } else if (file.name.endsWith(".m3u8", ignoreCase = true)) {
+        var text = file.readText()
+        if (onlyFitting && receiver != null && HlsPlaylist.isMaster(text)) {
+          text =
+            HlsPlaylist.filterMaster(text, file.toURI().toString()) {
+              Negotiator.variantPlays(it, source, receiver, checkSize = true)
+            }
+        }
+        Reply.Bytes(
+          text.toByteArray(),
+          "application/vnd.apple.mpegurl",
+          mapOf("Cache-Control" to "no-cache"),
+        )
+      } else {
+        val mime =
+          when (file.extension.lowercase()) {
+            "ts" -> Mime.TS
+            "m4s" -> "video/iso.segment"
+            "aac" -> "audio/aac"
+            else -> Mime.MP4
+          }
+        Reply.Media(FileMedia(file, mime))
+      }
+    }
+    val prefix = ensureServer().publish(handler)
+    val name = URLEncoder.encode(playlist.name, "UTF-8").replace("+", "%20")
+    return baseUrl(device) + prefix + name
+  }
+
   private suspend fun relay(device: CastDevice, source: SourceInfo, plan: CastPlan.Relay): String {
     _state.update { it.copy(stage = Stage.RELAYING, relay = "Connecting…", progress = null) }
     val receiver = _state.value.receiver ?: ReceiverCapabilities.HD_H264
-    val raw = withContext(Dispatchers.IO) { resolver.openTs(source, receiver) }
     val received = AtomicLong()
-    val counted = CountingInputStream(raw) { received.addAndGet(it.toLong()) }
-    // ffmpeg converts the audio on the way, so the relay sees a stream it can pass through.
-    val converted = if (plan.convertAudio) Ffmpeg.aacRelay(counted) else counted
+    val converted =
+      if (!source.remote) {
+        // A presentation on disk: ffmpeg reads it as one stream, converting the audio if needed.
+        val path = DesktopResolver.fileOf(source.url ?: throw IOException("No playlist")).path
+        CountingInputStream(Ffmpeg.tsFrom(path, plan.convertAudio)) {
+          received.addAndGet(it.toLong())
+        }
+      } else {
+        val raw = withContext(Dispatchers.IO) { resolver.openTs(source, receiver) }
+        val counted = CountingInputStream(raw) { received.addAndGet(it.toLong()) }
+        // ffmpeg converts the audio on the way, so the relay sees a stream it can pass through.
+        if (plan.convertAudio) Ffmpeg.aacRelay(counted) else counted
+      }
     relayInput = converted
     val input = BufferedInputStream(converted, 256 * 1024)
     input.mark(8 * 1024 * 1024)
