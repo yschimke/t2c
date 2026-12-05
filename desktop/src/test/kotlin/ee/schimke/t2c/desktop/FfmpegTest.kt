@@ -138,7 +138,8 @@ class FfmpegTest {
 
   @Test
   fun relayConvertsTheAudioToAac() {
-    val ts = sample("live.ts", "libx264", "mp2")
+    // More than the pipes hold: closing after the probe has to stop ffmpeg mid-stream.
+    val ts = sample("live.ts", "libx264", "mp2", seconds = 60)
     val converted = Ffmpeg.aacRelay(ts.inputStream())
     BufferedInputStream(converted).use { input ->
       val layout = TsProbe.probe(input)!!
