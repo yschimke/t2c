@@ -390,8 +390,11 @@ object Ffmpeg {
     }
     return object : java.io.FilterInputStream(process.inputStream) {
       override fun close() {
+        // Kill ffmpeg before touching its pipes: Process.destroy() closes ffmpeg's input first,
+        // which blocks behind the pump's write once ffmpeg, its output no longer read, stops
+        // reading, and the process is never signalled. With ffmpeg gone the pump's write fails.
+        process.toHandle().destroyForcibly()
         runCatching { input?.close() }
-        process.destroy()
         super.close()
       }
     }

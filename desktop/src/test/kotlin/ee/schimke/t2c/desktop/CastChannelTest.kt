@@ -22,9 +22,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.After
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 
 class CastChannelTest {
+  /** A hung process or socket fails the test with the stuck thread's stack, not the build. */
+  @get:Rule
+  val timeout: Timeout =
+    Timeout.builder().withTimeout(2, TimeUnit.MINUTES).withLookingForStuckThread(true).build()
   private val server = ServerSocket(0)
   private val received = CopyOnWriteArrayList<CastMessage>()
   private val pong = CountDownLatch(1)

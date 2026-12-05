@@ -1,6 +1,8 @@
 // The desktop app: the same negotiation, IPTV inputs, relay and progressive HLS as the Android app
 // (from :core), with the Cast v2 protocol spoken directly, receivers found over mDNS, and ffmpeg
 // doing the probing and the transcode.
+import java.time.Duration
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -36,6 +38,16 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.truth)
   testImplementation(libs.kotlinx.coroutines.core)
+}
+
+tasks.test {
+  // The ffmpeg tests start real processes: a stuck one fails the build, named, instead of holding
+  // CI until the job's own limit.
+  timeout.set(Duration.ofMinutes(10))
+  testLogging {
+    events("started", "passed", "skipped", "failed")
+    exceptionFormat = TestExceptionFormat.FULL
+  }
 }
 
 compose.desktop {
