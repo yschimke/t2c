@@ -113,14 +113,18 @@ object SourceProbe {
   }
 
   /**
-   * The times of the video's keyframes, hopping from one to the next through the extractor's index
-   * (no sample is read); null when there is no video or it can't be opened.
+   * The times of the video's keyframes: hopping from one to the next through the extractor's index,
+   * or, where a seek doesn't move forward (Android's Matroska extractor seeks to the cue at or
+   * before the time, whatever the mode), stepping through the samples to the next. Null when there
+   * is no video, it can't be opened, or this takes longer than [budgetMs].
    */
   fun keyframeTimesUs(
     context: Context,
     uri: Uri,
     headers: Map<String, String> = emptyMap(),
+    budgetMs: Long = 10_000,
   ): List<Long>? {
+    val deadline = System.nanoTime() + budgetMs * 1_000_000
     val extractor = MediaExtractor()
     try {
       if (isRemote(uri)) extractor.setDataSource(uri.toString(), headers)
@@ -133,10 +137,23 @@ object SourceProbe {
       extractor.seekTo(0, MediaExtractor.SEEK_TO_NEXT_SYNC)
       val times = mutableListOf<Long>()
       var time = extractor.sampleTime
-      while (time >= 0 && (times.isEmpty() || time > times.last())) {
+      while (time >= 0) {
+        if (System.nanoTime() > deadline) return null
         times += time
         extractor.seekTo(time + 1, MediaExtractor.SEEK_TO_NEXT_SYNC)
+        if (extractor.sampleTime <= time) {
+          // The seek went back: from this keyframe, step to the next one.
+          extractor.seekTo(time, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+          while (
+            extractor.advance() &&
+              (extractor.sampleTime <= time ||
+                extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC == 0)
+          ) {
+            if (System.nanoTime() > deadline) return null
+          }
+        }
         time = extractor.sampleTime
+        if (time in 0..times.last()) break
       }
       return times
     } catch (_: Exception) {
