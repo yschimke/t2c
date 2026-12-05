@@ -112,6 +112,40 @@ object SourceProbe {
     )
   }
 
+  /**
+   * The times of the video's keyframes, hopping from one to the next through the extractor's index
+   * (no sample is read); null when there is no video or it can't be opened.
+   */
+  fun keyframeTimesUs(
+    context: Context,
+    uri: Uri,
+    headers: Map<String, String> = emptyMap(),
+  ): List<Long>? {
+    val extractor = MediaExtractor()
+    try {
+      if (isRemote(uri)) extractor.setDataSource(uri.toString(), headers)
+      else extractor.setDataSource(context, uri, null)
+      val track =
+        (0 until extractor.trackCount).firstOrNull {
+          extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+        } ?: return null
+      extractor.selectTrack(track)
+      extractor.seekTo(0, MediaExtractor.SEEK_TO_NEXT_SYNC)
+      val times = mutableListOf<Long>()
+      var time = extractor.sampleTime
+      while (time >= 0 && (times.isEmpty() || time > times.last())) {
+        times += time
+        extractor.seekTo(time + 1, MediaExtractor.SEEK_TO_NEXT_SYNC)
+        time = extractor.sampleTime
+      }
+      return times
+    } catch (_: Exception) {
+      return null
+    } finally {
+      extractor.release()
+    }
+  }
+
   /** Opens the source for serving as it is; null when it is a pipe or has no known length. */
   fun openSeekable(context: Context, uri: Uri): ParcelFileDescriptor? {
     val pfd =

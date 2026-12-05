@@ -62,7 +62,7 @@ class Transcoder(private val context: Context) {
       Transformer.Builder(context)
         // The muxer closes a fragment at the first keyframe past this, so it sits under the
         // keyframe interval: fragments then end on every keyframe, 2 s apart.
-        .setMuxerFactory(InAppFragmentedMp4Muxer.Factory(FRAGMENT_MS * 3 / 4))
+        .setMuxerFactory(InAppFragmentedMp4Muxer.Factory(MIN_FRAGMENT_MS))
         .setEncoderFactory(
           DefaultEncoderFactory.Builder(context)
             .apply {
@@ -182,6 +182,8 @@ class Transcoder(private val context: Context) {
 
   companion object {
     const val FRAGMENT_MS = 2000L
+    /** The muxer's fragment duration: it closes a fragment at the first keyframe past this. */
+    const val MIN_FRAGMENT_MS = FRAGMENT_MS * 3 / 4
   }
 }
 

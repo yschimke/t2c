@@ -251,6 +251,28 @@ object CastPipeline {
     }
 
   /**
+   * How long copied video's fragments can get, from its keyframes: the playlist's target duration
+   * must hold for every fragment from the first publish on. 0 when the video is re-encoded (a
+   * keyframe every 2 s) or its keyframes can't be read.
+   */
+  private suspend fun longestFragmentSeconds(
+    uri: Uri,
+    source: SourceInfo,
+    plan: CastPlan.Convert,
+  ): Double {
+    if (plan.reencodesVideo || source.videoMime == null) return 0.0
+    val keyframes =
+      withContext(Dispatchers.IO) { SourceProbe.keyframeTimesUs(context, uri, source.headers) }
+        ?: return 0.0
+    val endUs = (source.durationMs ?: 0) * 1000
+    return ProgressiveHls.longestFragmentSeconds(
+      keyframes,
+      maxOf(endUs, keyframes.lastOrNull() ?: 0),
+      Transcoder.MIN_FRAGMENT_MS * 1000,
+    )
+  }
+
+  /**
    * Starts the transcode and returns, once its first fragments are written, an HLS playlist that
    * grows with it: the receiver plays from the start while the phone encodes ahead of it. A video
    * converted before is served from the cache at once.
@@ -265,7 +287,7 @@ object CastPipeline {
     CastService.start(context, source.title, _state.value.deviceName)
     val file = convertedFile(uri, plan)
     val done = File(file.path + ".done")
-    val hls = ProgressiveHls(file)
+    val hls = ProgressiveHls(file, longestFragmentSeconds(uri, source, plan))
     if (file.exists() && done.exists()) {
       hls.end()
     } else {
