@@ -62,17 +62,24 @@ class Transcoder(private val context: Context) {
       Transformer.Builder(context)
         // The muxer closes a fragment at the first keyframe past this, so it sits under the
         // keyframe interval: fragments then end on every keyframe, 2 s apart.
-        .setMuxerFactory(InAppFragmentedMp4Muxer.Factory(FRAGMENT_MS * 3 / 4))
+        .setMuxerFactory(InAppFragmentedMp4Muxer.Factory(MIN_FRAGMENT_MS))
         .setEncoderFactory(
           DefaultEncoderFactory.Builder(context)
-            .setRequestedVideoEncoderSettings(
-              VideoEncoderSettings.Builder()
-                .setBitrate(Negotiator.videoBitrate(info, plan))
-                .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                // A keyframe per fragment: segments start on time, and seeking lands near.
-                .setiFrameIntervalSeconds(FRAGMENT_MS / 1000f)
-                .build(),
-            )
+            .apply {
+              // Settings other than the defaults make Transformer encode the video
+              // (videoNeedsEncoding), so they are only asked for when it is re-encoded anyway: a
+              // remux, or an audio-only conversion, copies the video's samples.
+              if (plan.reencodesVideo) {
+                setRequestedVideoEncoderSettings(
+                  VideoEncoderSettings.Builder()
+                    .setBitrate(Negotiator.videoBitrate(info, plan))
+                    .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    // A keyframe per fragment: segments start on time, and seeking lands near.
+                    .setiFrameIntervalSeconds(FRAGMENT_MS / 1000f)
+                    .build(),
+                )
+              }
+            }
             .setEnableFallback(true)
             .build(),
         )
@@ -175,6 +182,8 @@ class Transcoder(private val context: Context) {
 
   companion object {
     const val FRAGMENT_MS = 2000L
+    /** The muxer's fragment duration: it closes a fragment at the first keyframe past this. */
+    const val MIN_FRAGMENT_MS = FRAGMENT_MS * 3 / 4
   }
 }
 

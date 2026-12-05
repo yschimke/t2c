@@ -163,4 +163,35 @@ class Fmp4Test {
     full.delete()
     growing.delete()
   }
+
+  @Test
+  fun `fragments over copied video end at the first keyframe past the minimum`() {
+    // Keyframes every second, then a 9 s GOP: fragments of 2, 2, 9 and the 1 s tail.
+    val keyframes = listOf(0L, 1, 2, 3, 4, 13).map { it * 1_000_000 }
+    assertThat(ProgressiveHls.longestFragmentSeconds(keyframes, 14_000_000, 1_500_000))
+      .isEqualTo(9.0)
+    // A long tail after the last keyframe is a fragment of its own.
+    assertThat(ProgressiveHls.longestFragmentSeconds(listOf(0L), 10_000_000, 1_500_000))
+      .isEqualTo(10.0)
+    assertThat(ProgressiveHls.longestFragmentSeconds(emptyList(), 10_000_000, 1_500_000))
+      .isEqualTo(0.0)
+  }
+
+  @Test
+  fun `the target duration holds the longest fragment from the first playlist on`() {
+    val full = Files.createTempFile("t2c", ".mp4").toFile()
+    write(full, 2)
+    val hls = ProgressiveHls(full, longestFragmentSeconds = 8.4)
+    assertThat(hls.playlist()).contains("#EXT-X-TARGETDURATION:9\n")
+    // A fragment a little over the keyframes' spacing (8.033 s against 8) still fits: EXTINF is
+    // held to the target once rounded, so the target doesn't move.
+    val long = Files.createTempFile("t2c", ".mp4").toFile()
+    SyntheticFmp4.write(long, 16, gopFrames = 241)
+    val exact = ProgressiveHls(long, longestFragmentSeconds = 8.0)
+    assertThat(exact.playlist()).contains("#EXTINF:8.033,")
+    assertThat(exact.playlist()).contains("#EXT-X-TARGETDURATION:8\n")
+    long.delete()
+    assertThat(ProgressiveHls(full).playlist()).contains("#EXT-X-TARGETDURATION:6\n")
+    full.delete()
+  }
 }

@@ -48,6 +48,7 @@ class NegotiatorTest {
   fun `an MKV of H264 and AAC is remuxed, not transcoded`() {
     val plan = Negotiator.plan(source(container = Mime.MATROSKA), hd) as CastPlan.Convert
     assertThat(plan.isRemux).isTrue()
+    assertThat(plan.reencodesVideo).isFalse()
   }
 
   @Test
@@ -56,6 +57,7 @@ class NegotiatorTest {
       Negotiator.plan(source(container = Mime.MATROSKA, audio = "audio/ac3"), hd)
         as CastPlan.Convert
     assertThat(plan.videoMime).isNull()
+    assertThat(plan.reencodesVideo).isFalse()
     assertThat(plan.audioMime).isEqualTo(Mime.AAC)
     assertThat(plan.reasons.joinToString()).contains("Dolby Digital")
   }
@@ -68,6 +70,7 @@ class NegotiatorTest {
     assertThat(plan.videoMime).isEqualTo(Mime.AVC)
     assertThat(plan.shortSide).isEqualTo(1080)
     assertThat(plan.toneMapHdr).isTrue()
+    assertThat(plan.reencodesVideo).isTrue()
     assertThat(plan.audioMime).isNull()
   }
 

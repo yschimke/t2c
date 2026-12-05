@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 /**
  * Indexes a fragmented MP4 while it is being written: the init section (everything up to the end of
@@ -188,9 +189,9 @@ class Fmp4Index {
  * playlist that grows while the transcode runs and ends with it, `init.mp4` and a segment per
  * fragment. The receiver starts on the first fragments while the rest are encoded.
  */
-class ProgressiveHls(private val file: File) {
+class ProgressiveHls(private val file: File, longestFragmentSeconds: Double = 0.0) {
   private val index = Fmp4Index()
-  private var maxDuration = 0.0
+  private var targetDuration = ceil(maxOf(longestFragmentSeconds, 6.0)).toInt()
 
   @Volatile
   var ended = false
@@ -220,12 +221,14 @@ class ProgressiveHls(private val file: File) {
   fun playlist(): String {
     refresh()
     val fragments = index.fragments.toList()
-    for (f in fragments) maxDuration = maxOf(maxDuration, f.durationSeconds)
+    // RFC 8216: each EXTINF, rounded to the nearest second, is at most the target.
+    for (f in fragments) targetDuration = maxOf(targetDuration, f.durationSeconds.roundToInt())
     return buildString {
       append("#EXTM3U\n#EXT-X-VERSION:7\n")
-      // Fixed while it grows (players don't expect it to change): fragments are cut at the first
-      // keyframe past 2 s, so passed-through video with long GOPs can exceed it a little.
-      append("#EXT-X-TARGETDURATION:${ceil(maxOf(maxDuration, 6.0)).toInt()}\n")
+      // Fixed while it grows: RFC 8216 forbids changing it. Re-encoded video has a keyframe every
+      // 2 s, so 6 s holds; copied video's longest fragment is worked out from its keyframes before
+      // the first fragment is published (longestFragmentSeconds).
+      append("#EXT-X-TARGETDURATION:$targetDuration\n")
       append("#EXT-X-PLAYLIST-TYPE:${if (ended) "VOD" else "EVENT"}\n")
       append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-INDEPENDENT-SEGMENTS\n")
       append("#EXT-X-MAP:URI=\"init.mp4\"\n")
@@ -246,6 +249,27 @@ class ProgressiveHls(private val file: File) {
     val n = name.removePrefix("f").removeSuffix(".m4s").toIntOrNull() ?: return null
     val f = index.fragments.getOrNull(n) ?: return null
     return FileSliceMedia(file, f.offset, f.length, "video/iso.segment")
+  }
+
+  companion object {
+    /**
+     * The longest fragment a fragmented MP4 muxer writes over video whose keyframes are at
+     * [keyframesUs], ending at [endUs]: like Media3's, it closes a fragment at the first keyframe
+     * at least [minFragmentUs] after the fragment's start.
+     */
+    fun longestFragmentSeconds(keyframesUs: List<Long>, endUs: Long, minFragmentUs: Long): Double {
+      if (keyframesUs.isEmpty()) return 0.0
+      var start = keyframesUs.first()
+      var longest = 0L
+      for (keyframe in keyframesUs) {
+        if (keyframe - start >= minFragmentUs) {
+          longest = maxOf(longest, keyframe - start)
+          start = keyframe
+        }
+      }
+      longest = maxOf(longest, endUs - start)
+      return longest / 1_000_000.0
+    }
   }
 
   val handler = RouteHandler { subPath, _ ->
