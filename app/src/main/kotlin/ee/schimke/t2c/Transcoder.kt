@@ -65,14 +65,21 @@ class Transcoder(private val context: Context) {
         .setMuxerFactory(InAppFragmentedMp4Muxer.Factory(FRAGMENT_MS * 3 / 4))
         .setEncoderFactory(
           DefaultEncoderFactory.Builder(context)
-            .setRequestedVideoEncoderSettings(
-              VideoEncoderSettings.Builder()
-                .setBitrate(Negotiator.videoBitrate(info, plan))
-                .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                // A keyframe per fragment: segments start on time, and seeking lands near.
-                .setiFrameIntervalSeconds(FRAGMENT_MS / 1000f)
-                .build(),
-            )
+            .apply {
+              // Settings other than the defaults make Transformer encode the video
+              // (videoNeedsEncoding), so they are only asked for when it is re-encoded anyway: a
+              // remux, or an audio-only conversion, copies the video's samples.
+              if (plan.reencodesVideo) {
+                setRequestedVideoEncoderSettings(
+                  VideoEncoderSettings.Builder()
+                    .setBitrate(Negotiator.videoBitrate(info, plan))
+                    .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    // A keyframe per fragment: segments start on time, and seeking lands near.
+                    .setiFrameIntervalSeconds(FRAGMENT_MS / 1000f)
+                    .build(),
+                )
+              }
+            }
             .setEnableFallback(true)
             .build(),
         )

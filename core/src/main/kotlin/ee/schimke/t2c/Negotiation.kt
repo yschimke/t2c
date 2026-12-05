@@ -252,6 +252,10 @@ sealed interface CastPlan {
   ) : CastPlan {
     val isRemux
       get() = videoMime == null && audioMime == null && shortSide == null && frameRate == null
+
+    /** Whether the video is decoded and encoded again, rather than its samples copied. */
+    val reencodesVideo
+      get() = videoMime != null || shortSide != null || frameRate != null || toneMapHdr
   }
 
   /**
