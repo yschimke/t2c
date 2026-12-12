@@ -174,9 +174,10 @@ class CastActivity : ComponentActivity() {
     if (intent != null) {
       Log.i(
         TAG,
-        "Intent ${intent.action} data=${intent.data} type=${intent.type} from=$referrer " +
-          "flags=0x${Integer.toHexString(intent.flags)} extras=${intent.extras?.keySet()} " +
-          "text=${intent.getStringExtra(Intent.EXTRA_TEXT)}",
+        "Intent ${intent.action} data=${LogRedaction.url(intent.dataString)} type=${intent.type} " +
+          "from=$referrer flags=0x${Integer.toHexString(intent.flags)} " +
+          "extras=${intent.extras?.keySet()} " +
+          "text=${LogRedaction.text(intent.getStringExtra(Intent.EXTRA_TEXT))}",
       )
     }
     val (uri, type) = sourceOf(intent) ?: return

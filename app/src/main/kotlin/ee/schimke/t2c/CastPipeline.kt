@@ -127,7 +127,10 @@ object CastPipeline {
     title: String? = null,
   ) {
     if (uri == _state.value.sourceUri && _state.value.source != null) return
-    Log.i(TAG, "Source $uri type=$intentType title=$title headers=${headers.keys}")
+    Log.i(
+      TAG,
+      "Source ${LogRedaction.url(uri.toString())} type=$intentType title=$title headers=${headers.keys}",
+    )
     cancelCast()
     _state.update {
       it.copy(sourceUri = uri, source = null, plan = null, stage = Stage.PROBING, message = null)
@@ -158,7 +161,10 @@ object CastPipeline {
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.w(TAG, "Could not open $uri", e)
+        Log.w(
+          TAG,
+          "Could not open ${LogRedaction.url(uri.toString())}: ${LogRedaction.text(e.toString())}",
+        )
         fail("Could not open it: ${e.message ?: e.javaClass.simpleName}")
       }
     }
@@ -213,7 +219,7 @@ object CastPipeline {
     job = scope.launch {
       try {
         val url = prepare(uri, source, plan, castSession)
-        Log.i(TAG, "Loading $url")
+        Log.i(TAG, "Loading ${LogRedaction.url(url)}")
         _state.update { it.copy(stage = Stage.LOADING, mediaUrl = url, progress = null) }
         load(castSession, url, source, plan)
       } catch (e: CancellationException) {
@@ -672,9 +678,15 @@ object CastPipeline {
     return File(File(context.cacheDir, "cast"), "$key.mp4")
   }
 
-  /** The source for the log, with its header names but not their values (tokens, cookies). */
+  /** The source for the log: header names without values, and its URL redacted ([LogRedaction]). */
   private fun describe(source: SourceInfo): String =
-    source.copy(headers = source.headers.mapValues { "…" }).toString()
+    source
+      .copy(
+        url = LogRedaction.url(source.url),
+        headers = source.headers.mapValues { "…" },
+        variants = emptyList(),
+      )
+      .toString() + " variants=${source.variants.size}"
 
   /**
    * This phone's address on the interface that routes to the receiver: a connected UDP socket picks
