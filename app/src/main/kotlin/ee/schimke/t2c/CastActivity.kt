@@ -183,7 +183,8 @@ class CastActivity : ComponentActivity() {
       )
     }
     val (uri, type) = sourceOf(intent) ?: return
-    CastPipeline.setSource(uri, type)
+    // Another app's player hand-off: its title, and the headers its provider wants.
+    CastPipeline.setSource(uri, type, PlayerExtras.headers(intent!!), PlayerExtras.title(intent))
     if (autoCast) {
       autoCastPending = true
       armAutoCast()
