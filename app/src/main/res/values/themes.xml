@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.T2c" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!-- The launch splash: the icon's screen on the icon's colour, then the app's theme. -->
+    <style name="Theme.T2c.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/t2c_brand</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.T2c</item>
+    </style>
+</resources>
