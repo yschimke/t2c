@@ -43,6 +43,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           outcome: ${{ steps.release.outcome }}
+          manifest: .github/.release-please-manifest.json
 
   release:
     needs: release-please
