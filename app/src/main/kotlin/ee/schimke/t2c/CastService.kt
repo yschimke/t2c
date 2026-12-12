@@ -11,14 +11,18 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 
 /**
  * Keeps the process in the foreground, and Wi-Fi awake, while the phone transcodes or the receiver
- * streams from it: with the screen off, the HTTP server would otherwise stall mid-film.
+ * streams from it: with the screen off, the HTTP server would otherwise stall mid-film. The Wi-Fi
+ * lock keeps the radio up; the partial wake lock keeps the CPU running the transcode and the server
+ * once the screen is off, which a foreground service alone doesn't.
  */
 class CastService : Service() {
   private var wifiLock: WifiManager.WifiLock? = null
+  private var wakeLock: PowerManager.WakeLock? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -44,12 +48,22 @@ class CastService : Service() {
         else WifiManager.WIFI_MODE_FULL_HIGH_PERF
       wifiLock = wifi.createWifiLock(mode, "t2c:serve").apply { acquire() }
     }
+    if (wakeLock == null) {
+      val power = getSystemService(PowerManager::class.java)
+      wakeLock =
+        power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "t2c:serve").apply {
+          setReferenceCounted(false)
+          acquire()
+        }
+    }
     return START_NOT_STICKY
   }
 
   override fun onDestroy() {
     wifiLock?.takeIf { it.isHeld }?.release()
     wifiLock = null
+    wakeLock?.takeIf { it.isHeld }?.release()
+    wakeLock = null
     super.onDestroy()
   }
 

@@ -2,12 +2,14 @@ package ee.schimke.t2c
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -99,6 +101,26 @@ class CastActivity : ComponentActivity() {
     super.onCreate(savedInstanceState)
     CastPipeline.init(this)
     autoCast = prefs.getBoolean(AUTO_CAST, true)
+    // Cast starts once local network access is answered: a media router registered before the grant
+    // gets no network routes from the system, and keeps getting none after it, so the device list
+    // would stay empty until the process restarted.
+    val wanted = missingPermissions()
+    if (wanted.isEmpty()) startCast() else permissionRequest.launch(wanted)
+    handle(intent)
+    setContent { MaterialTheme { Surface { Screen() } } }
+  }
+
+  private val permissionRequest =
+    registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { startCast() }
+
+  private fun missingPermissions(): Array<String> = buildList {
+    if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+    if (Build.VERSION.SDK_INT >= 37) add(LOCAL_NETWORK)
+  }
+    .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    .toTypedArray()
+
+  private fun startCast() {
     CastContext.getSharedInstance(this, Executors.newSingleThreadExecutor())
       .addOnSuccessListener(this) { cast ->
         CastPipeline.attach(cast)
@@ -108,8 +130,6 @@ class CastActivity : ComponentActivity() {
       .addOnFailureListener(this) { e ->
         castError = "Cast is not available on this phone (Google Play services): ${e.message}"
       }
-    handle(intent)
-    setContent { MaterialTheme { Surface { Screen() } } }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -125,7 +145,7 @@ class CastActivity : ComponentActivity() {
   }
 
   override fun onStop() {
-    router.removeCallback(routerCallback)
+    if (selector != null) router.removeCallback(routerCallback)
     super.onStop()
   }
 
@@ -151,6 +171,14 @@ class CastActivity : ComponentActivity() {
   }
 
   private fun handle(intent: Intent?) {
+    if (intent != null) {
+      Log.i(
+        TAG,
+        "Intent ${intent.action} data=${intent.data} type=${intent.type} from=$referrer " +
+          "flags=0x${Integer.toHexString(intent.flags)} extras=${intent.extras?.keySet()} " +
+          "text=${intent.getStringExtra(Intent.EXTRA_TEXT)}",
+      )
+    }
     val (uri, type) = sourceOf(intent) ?: return
     CastPipeline.setSource(uri, type)
     if (autoCast) {
@@ -214,21 +242,10 @@ class CastActivity : ComponentActivity() {
   @Composable
   private fun Screen() {
     val state by CastPipeline.state.collectAsState()
-    val permissions =
-      rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        startDiscovery()
-      }
     val pick =
       rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) CastPipeline.setSource(uri, null)
       }
-    LaunchedEffect(Unit) {
-      val wanted = buildList {
-        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-        if (Build.VERSION.SDK_INT >= 37) add("android.permission.ACCESS_LOCAL_NETWORK")
-      }
-      if (wanted.isNotEmpty()) permissions.launch(wanted.toTypedArray())
-    }
 
     var filter by remember { mutableStateOf("") }
     val channels =
@@ -545,7 +562,9 @@ class CastActivity : ComponentActivity() {
   }
 
   private companion object {
+    const val TAG = "CastActivity"
     const val AUTO_CAST = "auto_cast"
+    const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     const val LAST_ROUTE_ID = "last_route_id"
     const val LAST_ROUTE_NAME = "last_route_name"
     const val AUTO_CAST_WAIT_MS = 15_000L
