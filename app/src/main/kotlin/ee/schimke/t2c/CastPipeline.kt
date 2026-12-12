@@ -595,6 +595,7 @@ object CastPipeline {
   }
 
   private fun fail(message: String) {
+    CastService.setAwake(false)
     _state.update { it.copy(stage = Stage.FAILED, message = message, progress = null) }
   }
 
@@ -619,6 +620,8 @@ object CastPipeline {
               }
             else -> null
           } ?: return
+        // Ended or failed on the receiver: nothing fetches from the phone until it plays again.
+        CastService.setAwake(stage != Stage.ENDED && stage != Stage.FAILED)
         if (stage != _state.value.stage) {
           Log.i(
             TAG,

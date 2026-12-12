@@ -40,31 +40,45 @@ class CastService : Service() {
     } else {
       startForeground(ID, notification)
     }
-    if (wifiLock == null) {
-      val wifi = applicationContext.getSystemService(WifiManager::class.java)
-      @Suppress("DEPRECATION")
-      val mode =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        else WifiManager.WIFI_MODE_FULL_HIGH_PERF
-      wifiLock = wifi.createWifiLock(mode, "t2c:serve").apply { acquire() }
-    }
-    if (wakeLock == null) {
-      val power = getSystemService(PowerManager::class.java)
-      wakeLock =
-        power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "t2c:serve").apply {
-          setReferenceCounted(false)
-          acquire()
-        }
-    }
+    instance = this
+    hold(true)
     return START_NOT_STICKY
   }
 
   override fun onDestroy() {
-    wifiLock?.takeIf { it.isHeld }?.release()
-    wifiLock = null
-    wakeLock?.takeIf { it.isHeld }?.release()
-    wakeLock = null
+    hold(false)
+    if (instance === this) instance = null
     super.onDestroy()
+  }
+
+  /** Takes or drops the Wi-Fi and wake locks, leaving the service (and its notification) up. */
+  private fun hold(awake: Boolean) {
+    val wifi =
+      wifiLock
+        ?: applicationContext
+          .getSystemService(WifiManager::class.java)
+          .createWifiLock(
+            @Suppress("DEPRECATION")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+              WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+            "t2c:serve",
+          )
+          .apply { setReferenceCounted(false) }
+          .also { wifiLock = it }
+    val wake =
+      wakeLock
+        ?: getSystemService(PowerManager::class.java)
+          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "t2c:serve")
+          .apply { setReferenceCounted(false) }
+          .also { wakeLock = it }
+    if (awake) {
+      if (!wifi.isHeld) wifi.acquire()
+      if (!wake.isHeld) wake.acquire()
+    } else {
+      if (wifi.isHeld) wifi.release()
+      if (wake.isHeld) wake.release()
+    }
   }
 
   private fun notification(title: String, device: String?): Notification {
@@ -118,6 +132,17 @@ class CastService : Service() {
         // process lives.
         Log.w(TAG, "Could not start the foreground service", e)
       }
+    }
+
+    /** The running service, so the pipeline can drop and retake the locks; main thread only. */
+    private var instance: CastService? = null
+
+    /**
+     * Keeps the phone awake while the receiver may still fetch from it or a transcode runs, and
+     * lets it sleep once playback ended or failed (the session can stay connected for hours after).
+     */
+    fun setAwake(awake: Boolean) {
+      instance?.hold(awake)
     }
 
     fun stop(context: Context) {

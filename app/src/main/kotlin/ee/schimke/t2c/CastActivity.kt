@@ -70,6 +70,7 @@ class CastActivity : ComponentActivity() {
 
   /** Until when an "Open with" still waits to cast to the default device, or 0. */
   private var autoCastUntil = 0L
+  private var autoCastPending = false
 
   private val routerCallback =
     object : MediaRouter.Callback() {
@@ -126,6 +127,7 @@ class CastActivity : ComponentActivity() {
         CastPipeline.attach(cast)
         selector = cast.mergedSelector
         startDiscovery()
+        armAutoCast()
       }
       .addOnFailureListener(this) { e ->
         castError = "Cast is not available on this phone (Google Play services): ${e.message}"
@@ -183,13 +185,23 @@ class CastActivity : ComponentActivity() {
     val (uri, type) = sourceOf(intent) ?: return
     CastPipeline.setSource(uri, type)
     if (autoCast) {
-      // Opened as another app's player: cast to the default device without asking. The pipeline
-      // starts by itself once a session is up.
-      autoCastUntil = SystemClock.elapsedRealtime() + AUTO_CAST_WAIT_MS
-      castToDefault(alone = false)
-      handler.postDelayed({ castToDefault(alone = true) }, 3_000)
-      handler.postDelayed({ castToDefault(alone = true) }, 8_000)
+      autoCastPending = true
+      armAutoCast()
     }
+  }
+
+  /**
+   * Opened as another app's player: casts to the default device without asking, and the pipeline
+   * starts by itself once a session is up. The wait starts once Cast is up (after the permission
+   * prompt), so time spent answering it doesn't use up the discovery window.
+   */
+  private fun armAutoCast() {
+    if (!autoCastPending || selector == null) return
+    autoCastPending = false
+    autoCastUntil = SystemClock.elapsedRealtime() + AUTO_CAST_WAIT_MS
+    castToDefault(alone = false)
+    handler.postDelayed({ castToDefault(alone = true) }, 3_000)
+    handler.postDelayed({ castToDefault(alone = true) }, 8_000)
   }
 
   /**
