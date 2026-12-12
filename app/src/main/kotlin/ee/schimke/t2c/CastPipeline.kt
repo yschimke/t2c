@@ -127,6 +127,10 @@ object CastPipeline {
     title: String? = null,
   ) {
     if (uri == _state.value.sourceUri && _state.value.source != null) return
+    Log.i(
+      TAG,
+      "Source ${LogRedaction.url(uri.toString())} type=$intentType title=$title headers=${headers.keys}",
+    )
     cancelCast()
     _state.update {
       it.copy(sourceUri = uri, source = null, plan = null, stage = Stage.PROBING, message = null)
@@ -136,7 +140,8 @@ object CastPipeline {
         val resolved =
           withContext(Dispatchers.IO) { resolver.resolve(uri, intentType, headers, title) }
         when (resolved) {
-          is Resolved.Channels ->
+          is Resolved.Channels -> {
+            Log.i(TAG, "Playlist \"${resolved.title}\": ${resolved.channels.size} channels")
             _state.update {
               it.copy(
                 sourceUri = null,
@@ -145,7 +150,9 @@ object CastPipeline {
                 stage = Stage.IDLE,
               )
             }
+          }
           is Resolved.Source -> {
+            Log.i(TAG, "Resolved: ${describe(resolved.info)}")
             _state.update { it.copy(source = resolved.info, stage = Stage.IDLE) }
             replan()
             if (session != null) start()
@@ -154,7 +161,10 @@ object CastPipeline {
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.w(TAG, "Could not open $uri", e)
+        Log.w(
+          TAG,
+          "Could not open ${LogRedaction.url(uri.toString())}: ${LogRedaction.text(e.toString())}",
+        )
         fail("Could not open it: ${e.message ?: e.javaClass.simpleName}")
       }
     }
@@ -205,9 +215,11 @@ object CastPipeline {
     val plan = s.plan?.takeIf { it !is CastPlan.Unsupported } ?: return
     val castSession = session ?: return
     cancelCast()
+    Log.i(TAG, "Casting to ${s.deviceName} as ${s.receiver?.label}: $plan")
     job = scope.launch {
       try {
         val url = prepare(uri, source, plan, castSession)
+        Log.i(TAG, "Loading ${LogRedaction.url(url)}")
         _state.update { it.copy(stage = Stage.LOADING, mediaUrl = url, progress = null) }
         load(castSession, url, source, plan)
       } catch (e: CancellationException) {
@@ -340,8 +352,10 @@ object CastPipeline {
     server ?: withContext(Dispatchers.IO) { MediaHttpServer() }.also { server = it }
 
   private suspend fun baseUrl(castSession: CastSession): String {
+    // The Cast SDK reads the session's device on the main thread only; the socket work is IO.
+    val receiver = castSession.castDevice?.inetAddress
     val host =
-      withContext(Dispatchers.IO) { localAddressFacing(castSession) }
+      withContext(Dispatchers.IO) { localAddressFacing(receiver) }
         ?: throw IOException("This phone has no address on the receiver's network")
     return "http://${host.hostAddress}:${ensureServer().port}"
   }
@@ -541,12 +555,17 @@ object CastPipeline {
       client.registerCallback(mediaCallback)
       client.addProgressListener(progressListener, 1000)
     }
+    Log.i(
+      TAG,
+      "Connected to ${device?.friendlyName} (${device?.modelName}), detected ${detected?.label}",
+    )
     _state.update { it.copy(deviceName = device?.friendlyName, detected = detected) }
     replan()
     start()
   }
 
   private fun onDisconnected() {
+    Log.i(TAG, "Disconnected")
     session?.remoteMediaClient?.let { client ->
       client.unregisterCallback(mediaCallback)
       client.removeProgressListener(progressListener)
@@ -576,6 +595,7 @@ object CastPipeline {
   }
 
   private fun fail(message: String) {
+    CastService.setAwake(false)
     _state.update { it.copy(stage = Stage.FAILED, message = message, progress = null) }
   }
 
@@ -600,6 +620,14 @@ object CastPipeline {
               }
             else -> null
           } ?: return
+        // Ended or failed on the receiver: nothing fetches from the phone until it plays again.
+        CastService.setAwake(stage != Stage.ENDED && stage != Stage.FAILED)
+        if (stage != _state.value.stage) {
+          Log.i(
+            TAG,
+            "Receiver: $stage" + if (stage == Stage.FAILED) " (${client.mediaStatus})" else "",
+          )
+        }
         _state.update {
           it.copy(
             stage = stage,
@@ -623,8 +651,10 @@ object CastPipeline {
 
       override fun onSessionEnded(session: CastSession, error: Int) = onDisconnected()
 
-      override fun onSessionStartFailed(session: CastSession, error: Int) =
+      override fun onSessionStartFailed(session: CastSession, error: Int) {
+        Log.w(TAG, "Session start failed: $error")
         fail("Could not connect to the receiver ($error)")
+      }
 
       override fun onSessionSuspended(session: CastSession, reason: Int) {}
 
@@ -651,12 +681,21 @@ object CastPipeline {
     return File(File(context.cacheDir, "cast"), "$key.mp4")
   }
 
+  /** The source for the log: header names without values, and its URL redacted ([LogRedaction]). */
+  private fun describe(source: SourceInfo): String =
+    source
+      .copy(
+        url = LogRedaction.url(source.url),
+        headers = source.headers.mapValues { "…" },
+        variants = emptyList(),
+      )
+      .toString() + " variants=${source.variants.size}"
+
   /**
    * This phone's address on the interface that routes to the receiver: a connected UDP socket picks
    * it without sending anything. Falls back to the active network's IPv4 address.
    */
-  private fun localAddressFacing(castSession: CastSession): InetAddress? {
-    val receiver = castSession.castDevice?.inetAddress
+  private fun localAddressFacing(receiver: InetAddress?): InetAddress? {
     if (receiver != null) {
       try {
         DatagramSocket().use { socket ->

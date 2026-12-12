@@ -41,6 +41,7 @@ dependencies {
 
   implementation(libs.play.services.cast.framework)
   implementation(libs.androidx.mediarouter)
+  implementation(libs.androidx.fragment)
   implementation(libs.media3.common)
   implementation(libs.media3.transformer)
   implementation(libs.media3.effect)
