@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.2](https://github.com/yschimke/t2c/compare/v0.1.1...v0.1.2) (2026-12-12)
+
+
+### Features
+
+* **android:** adaptive launcher icon and splash screen ([#14](https://github.com/yschimke/t2c/issues/14)) ([3c6ddbe](https://github.com/yschimke/t2c/commit/3c6ddbe8f2cc25fe82acaf9b09207f69564921b2))
+* **android:** read the title and headers an external-player hand-off carries ([#13](https://github.com/yschimke/t2c/issues/13)) ([cf2c05a](https://github.com/yschimke/t2c/commit/cf2c05a00889db1206b36d73aebb5b0ff33b6e02))
+
+
+### Bug Fixes
+
+* **android:** find cast devices on first run, keep serving with the screen off ([#11](https://github.com/yschimke/t2c/issues/11)) ([dffc1b3](https://github.com/yschimke/t2c/commit/dffc1b348bd013f059446e7c455ee9261c60f073))
+* copy the video in a remux instead of re-encoding it ([#10](https://github.com/yschimke/t2c/issues/10)) ([a462682](https://github.com/yschimke/t2c/commit/a462682e82bd5ad9c1b659a15b186dc22fad4df5))
+
 ## [0.1.1](https://github.com/yschimke/t2c/compare/v0.1.0...v0.1.1) (2026-12-04)
 
 
