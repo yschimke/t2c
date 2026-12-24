@@ -12,8 +12,8 @@ ktfmt { googleStyle() }
 
 android {
   namespace = "ee.schimke.t2c"
-  // Compose 1.12 (the stable BOM) publishes minCompileSdk 37 metadata.
-  compileSdk = 37
+  // Compose 1.13 (the stable BOM) publishes minCompileSdk 37.1 metadata.
+  compileSdk { version = release(37) { minorApiLevel = 1 } }
   buildFeatures { compose = true }
 
   defaultConfig {
