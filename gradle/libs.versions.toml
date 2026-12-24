@@ -3,7 +3,7 @@ agp = "9.5.3"
 kotlin = "2.4.21"
 ktfmt = "0.28.0"
 compose-bom = "2026.09.00"
-activity-compose = "1.13.0"
+activity-compose = "1.13.1"
 kotlinx-coroutines = "1.11.0"
 # Media3 Transformer: the remux and transcode to what the cast receiver decodes.
 media3 = "1.11.1"
