@@ -19,7 +19,7 @@ compose-ui = { module = "androidx.compose.ui:ui" }
 compose-foundation = { module = "androidx.compose.foundation:foundation" }
 compose-material3 = { module = "androidx.compose.material3:material3" }
 activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity-compose" }
-play-services-cast-framework = { module = "com.google.android.gms:play-services-cast-framework", version = "22.3.1" }
+play-services-cast-framework = { module = "com.google.android.gms:play-services-cast-framework", version = "23.0.0" }
 androidx-mediarouter = { module = "androidx.mediarouter:mediarouter", version = "1.9.1" }
 # Play services brings Fragment 1.1, older than the Activity Result API the activity uses.
 androidx-fragment = { module = "androidx.fragment:fragment", version = "1.9.2" }
