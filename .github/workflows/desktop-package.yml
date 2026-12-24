@@ -39,15 +39,15 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4.9.1
         with:
           distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
+          java-version: 21.0.13+9.0.LTS
+      - uses: gradle/actions/setup-gradle@v4.4.4
       - name: Install Linux packaging tools and ffmpeg
         if: runner.os == 'Linux'
         # ffmpeg for the desktop tests; they skip themselves where it isn't installed.
@@ -68,7 +68,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           FORMAT: ${{ matrix.format }}
         run: python3 scripts/stage-desktop-release.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: desktop-${{ matrix.platform }}
           path: _desktop-release/

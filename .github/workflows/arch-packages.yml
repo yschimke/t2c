@@ -75,7 +75,7 @@ jobs:
       found: ${{ steps.release.outputs.found }}
       version: ${{ steps.release.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
       - name: Install tools
         run: pacman -Syu --noconfirm --needed github-cli desktop-file-utils
       - name: Resolve the release
@@ -152,7 +152,7 @@ jobs:
           desktop-file-validate /home/builder/pkg/pkg/"$PKG"/usr/share/applications/"$DESKTOP_FILE"
           mkdir -p "$GITHUB_WORKSPACE/_arch"
           cp /home/builder/pkg/{PKGBUILD,.SRCINFO,"$DESKTOP_FILE"} /home/builder/pkg/"$PKG"-*.pkg.tar.zst "$GITHUB_WORKSPACE/_arch/"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         if: steps.release.outputs.found == 'true'
         with:
           name: arch-package
@@ -180,7 +180,7 @@ jobs:
     steps:
       - name: Install tools
         run: pacman -Syu --noconfirm --needed github-cli
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.3.0
         with:
           name: arch-package
           path: _arch
@@ -228,7 +228,7 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.3.0
         with:
           name: arch-package
           path: _arch
