@@ -37,6 +37,8 @@ jobs:
     uses: ./.github/workflows/desktop-package.yml
     with:
       tag: ${{ inputs.tag }}
+    secrets:
+      COO_MAVEN_TOKEN: ${{ secrets.COO_MAVEN_TOKEN }}
 
   publish-desktop:
     name: Attach desktop installers
